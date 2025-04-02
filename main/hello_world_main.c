@@ -5,6 +5,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
@@ -18,6 +19,10 @@
 #include "lvgl.h"
 #include "esp_lvgl_port.h" // Use the ESP LVGL port component
 #include "esp_lcd_gc9a01.h" // Include the GC9A01 driver
+#include "driver/sdmmc_host.h"
+#include "driver/sdspi_host.h"
+#include "esp_vfs_fat.h"
+#include "sdmmc_cmd.h"
 
 static const char *TAG = "APP";
 
@@ -38,8 +43,123 @@ static const char *TAG = "APP";
 #define LCD_BCKL_ON_LEVEL      1 // Backlight active HIGH
 #define LCD_BCKL_OFF_LEVEL     !LCD_BCKL_ON_LEVEL
 
+// SD Card Configuration
+#define MOUNT_POINT "/sdcard"
+#define SD_PIN_NUM_MISO 2
+#define SD_PIN_NUM_CS   13
+#define SD_PIN_NUM_MOSI 15
+#define SD_PIN_NUM_SCLK 14
+
 static lv_disp_t *disp_handle; // LVGL display handle
 
+static void sdcard_test(void)
+{
+    esp_err_t ret;
+
+    // Options for mounting the filesystem
+    esp_vfs_fat_sdmmc_mount_config_t mount_config = {
+        .format_if_mount_failed = false,
+        .max_files = 5,
+        .allocation_unit_size = 16 * 1024
+    };
+    sdmmc_card_t *card;
+    const char mount_point[] = MOUNT_POINT;
+    ESP_LOGI(TAG, "Initializing SD card");
+
+    // Use settings defined above to initialize SD card and mount FAT filesystem.
+    ESP_LOGI(TAG, "Using SPI peripheral");
+
+    // By default, SD card frequency is initialized to SDMMC_FREQ_DEFAULT (20MHz)
+    // For setting a specific frequency, use host.max_freq_khz (range 400kHz - 20MHz for SDSPI)
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+
+    // Configure SPI bus for SD card
+    spi_bus_config_t bus_cfg = {
+        .mosi_io_num = SD_PIN_NUM_MOSI,
+        .miso_io_num = SD_PIN_NUM_MISO,
+        .sclk_io_num = SD_PIN_NUM_SCLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = SOC_SPI_MAXIMUM_BUFFER_SIZE,  // Reduce transfer size to avoid overflow
+    };
+
+    // Initialize SPI bus without DMA for SD card
+    ret = spi_bus_initialize(host.slot, &bus_cfg, SPI_DMA_CH_AUTO);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize bus.");
+        return;
+    }
+
+    // This initializes the slot without card detect (CD) and write protect (WP) signals.
+    sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
+    slot_config.gpio_cs = SD_PIN_NUM_CS;
+    slot_config.host_id = host.slot;
+
+    // Configure CS pin
+    gpio_config_t cs_config = {
+        .pin_bit_mask = (1ULL << SD_PIN_NUM_CS),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    gpio_config(&cs_config);
+
+    ESP_LOGI(TAG, "Mounting filesystem");
+    ret = esp_vfs_fat_sdspi_mount(mount_point, &host, &slot_config, &mount_config, &card);
+
+    if (ret != ESP_OK) {
+        if (ret == ESP_FAIL) {
+            ESP_LOGE(TAG, "Failed to mount filesystem. "
+                     "If you want the card to be formatted, set format_if_mount_failed = true.");
+        } else {
+            ESP_LOGE(TAG, "Failed to initialize the card (%s). "
+                     "Make sure SD card lines have pull-up resistors in place.", esp_err_to_name(ret));
+        }
+        return;
+    }
+    ESP_LOGI(TAG, "Filesystem mounted");
+
+    // Card has been initialized, print its properties
+    sdmmc_card_print_info(stdout, card);
+
+    // --- File Operations Test ---
+    const char* file_path = MOUNT_POINT "/test.txt";
+    ESP_LOGI(TAG, "Opening file %s for writing", file_path);
+    FILE *f = fopen(file_path, "w");
+    if (f == NULL) {
+        ESP_LOGE(TAG, "Failed to open file for writing");
+        return;
+    }
+    fprintf(f, "Hello from ESP32! SD Card Test Successful.\n");
+    fclose(f);
+    ESP_LOGI(TAG, "File written successfully");
+
+    // Optional: Read file back
+    ESP_LOGI(TAG, "Reading file %s", file_path);
+    f = fopen(file_path, "r");
+    if (f == NULL) {
+        ESP_LOGE(TAG, "Failed to open file for reading");
+        return;
+    }
+    char line[128];
+    fgets(line, sizeof(line), f);
+    fclose(f);
+    // strip newline
+    char *pos = strchr(line, '\n');
+    if (pos) {
+        *pos = '\0';
+    }
+    ESP_LOGI(TAG, "Read from file: '%s'", line);
+
+    // --- Test Complete ---
+
+    // All done, unmount partition and disable SPI peripheral
+    // esp_vfs_fat_sdcard_unmount(mount_point, card);
+    // ESP_LOGI(TAG, "Card unmounted");
+    // spi_bus_free(host.slot);
+    // Note: Keep mounted and bus active as we might need it later
+}
 
 void app_main(void)
 {
@@ -141,6 +261,9 @@ void app_main(void)
     lv_obj_t * label = lv_label_create(scr);
     lv_label_set_text(label, "Hello LVGL!");
     lv_obj_align(label, LV_ALIGN_CENTER, 0, 0); // Align to center
+
+    // --- SD Card Test ---
+    sdcard_test();
 
     ESP_LOGI(TAG, "Starting main loop (tasks handled by LVGL port and FreeRTOS)");
     while (1) {
