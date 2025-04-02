@@ -74,7 +74,7 @@ void app_main(void)
     esp_lcd_panel_handle_t panel_handle = NULL;
     const esp_lcd_panel_dev_config_t panel_config = {
         .reset_gpio_num = LCD_PIN_NUM_RST,
-        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB, // Check datasheet if colors are swapped
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB, // Reverted back to RGB
         .bits_per_pixel = 16,                       // RGB565
         .vendor_config = NULL                       // No vendor specific config needed for basic GC9A01
     };
@@ -112,11 +112,11 @@ void app_main(void)
         .rotation = {
             .swap_xy = false,
             .mirror_x = false,
-            .mirror_y = false,
+            .mirror_y = true,
         },
         .flags = {
             .buff_dma = true, // Use DMA buffer
-            .swap_bytes = false // Check if byte swapping is needed for your display
+            .swap_bytes = true // Enable byte swapping
         }
     };
     disp_handle = lvgl_port_add_disp(&disp_cfg); // Add the display
