@@ -1,0 +1,9 @@
+---
+description: 
+globs: 
+alwaysApply: false
+---
+
+correct GC9A01 screen config verified:
+- RGB565 color format
+- LVGL config should enable Y mirror and swap bytes

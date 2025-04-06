@@ -1,0 +1,30 @@
+---
+description: 
+globs: 
+alwaysApply: true
+---
+
+This project is going to build a video player that read video file from TF card and display in screen
+
+function requirements:
+- driver a  circle screen that run GUI based LVGL
+- read/write video file from/to TF card that formated as fat32 or exfat
+- decode AVI video file contain MJPEG video stream
+- video file can be upload to TF card by using WiFi of ESP32
+
+hardware specifications:
+- MCU is ESP32 DOWD V3, equipped with 8M byte PSRAM and 16M byte Flash
+- 1.28 inch GC9A01 driver IC SPI interface TFT screen
+- SPI interface TF card socket
+- 2.4G antenna circuit
+- 2 user button
+- CH343X USB to serial for download and communication
+- detail of pin connection ref to @doc/hardware_diagram.png
+- the board manufacturer provide a arduino code @doc/factory.ino that run as expected
+
+software guideline:
+- project build with ESP IDF, use accessible component ESP register as possible.
+- suggested code should refer to example code of component, do not use assumed function
+
+codebase understand:
+- index all codebase build for target that list in compile db @build/compile_commands.json

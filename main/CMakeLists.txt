@@ -1,4 +1,9 @@
+file(GLOB_RECURSE SRCS "./*.c")
+
 idf_component_register(SRCS "hello_world_main.c"
-                    REQUIRES lvgl esp_lcd esp_lcd_gc9a01 esp_lvgl_port sdmmc fatfs
+                    REQUIRES lvgl esp_lcd esp_lcd_gc9a01 esp_lvgl_port sdmmc fatfs avi_player_rev
                     PRIV_REQUIRES spi_flash driver
-                    INCLUDE_DIRS "")
+                    INCLUDE_DIRS ".")
+
+# Add compiler options to suppress format-truncation errors
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=format-truncation -Wno-error=format)

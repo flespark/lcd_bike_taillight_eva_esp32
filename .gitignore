@@ -113,3 +113,7 @@ XUNIT_RESULT*.xml
 *.old
 *.tmp
 /tmp
+
+# reference
+/ref
+

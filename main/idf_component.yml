@@ -16,5 +16,5 @@ dependencies:
   #   public: true
   espressif/esp_lvgl_port:
     version: ^2.5.0
-    public: true
-  espressif/esp_lcd_gc9a01: =*
+  espressif/esp_lcd_gc9a01:
+    version: =*
