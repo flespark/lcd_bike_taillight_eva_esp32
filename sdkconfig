@@ -1991,6 +1991,12 @@ CONFIG_CU_DIAGNOSTICS_COLOR_ALWAYS=y
 # end of CMake Utilities
 
 #
+# JPEG Decoder
+#
+CONFIG_JD_USE_ROM=y
+# end of JPEG Decoder
+
+#
 # LVGL configuration
 #
 CONFIG_LV_CONF_SKIP=y

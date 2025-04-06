@@ -8,7 +8,7 @@
 #include <string.h>
 #include <sys/unistd.h>
 #include <sys/stat.h>
-#include <dirent.h>
+// #include <dirent.h> // Removed to potentially resolve DIR redefinition warning
 #include <inttypes.h>
 #include <errno.h> // Ensure errno.h is included
 #include "driver/spi_common.h"
@@ -34,6 +34,8 @@
 #include "avi_player.h"    // Include AVI player header
 #include <assert.h> // Ensure assert is included
 #include "driver/sdmmc_host.h" // Add include for sdmmc_host_t
+#include "jpeg_decoder.h" // Include JPEG decoder header
+// #include "freertos/semphr.h" // Remove Semaphore header
 
 #ifndef LVGL_TICK_PERIOD_MS // Define default tick period if not provided by port/config
 #define LVGL_TICK_PERIOD_MS 5
@@ -71,12 +73,29 @@
 #define AVI_FILE_PATH "240_25fps.avi"
 #define AVI_PLAYER_BUFFER_SIZE (60 * 1024)
 
+// JPEG Decode Settings
+#define JPEG_DECODE_BUFFER_SIZE (LCD_H_RES * LCD_V_RES * sizeof(lv_color_t)) // Buffer for one full decoded frame (RGB565)
+#define JPEG_SWAP_COLOR_BYTES 1 // Set to 1 if display requires RGB565 byte swap
+
 static const char *TAG = "APP";
-static lv_disp_t *disp_handle; 
+static lv_disp_t *disp_handle;
 static lv_obj_t *img_obj;      // LVGL image object for displaying frames
 static lv_img_dsc_t img_dsc;   // LVGL image descriptor
 static uint8_t *decode_buffer; // Buffer for decoded frames
+
+// Remove manual LVGL driver globals
+// static esp_lcd_panel_handle_t panel_handle = NULL;
+// static lv_color_t *lvgl_draw_buf1 = NULL;
+// static lv_color_t *lvgl_draw_buf2 = NULL; // Optional second buffer
+// static lv_draw_buf_t lvgl_disp_buf; // Declare the draw buffer struct
+// #define LVGL_DRAW_BUF_SIZE (LCD_H_RES * 40) // Buffer size in pixels (e.g., 40 lines)
+
 static bool video_playback_ended = false;
+// Remove Mutex
+// static SemaphoreHandle_t spi_mutex = NULL; // Mutex for SPI bus access
+
+// Remove tick wrapper
+// static void lvgl_tick_cb(void *arg) { ... }
 
 static esp_err_t sdcard_test(void);
 static void start_video_playback(const char *filename);
@@ -84,6 +103,9 @@ static void video_write_callback(frame_data_t *data, void *arg);
 static void audio_write_callback(frame_data_t *data, void *arg);
 static void audio_set_clock_callback(uint32_t rate, uint32_t bits_cfg, uint32_t ch, void *arg);
 static void avi_play_end_callback(void *arg);
+
+// Remove custom flush callback
+// static void spi_mutex_lvgl_flush_cb(lv_display_t *display, const lv_area_t *area, uint8_t *px_map) { ... }
 
 static esp_err_t sdcard_test(void)
 {
@@ -164,37 +186,63 @@ static esp_err_t sdcard_test(void)
 
 static void video_write_callback(frame_data_t *data, void *arg) {
     if (data->type != FRAME_TYPE_VIDEO) {
-        ESP_LOGE(TAG, "Received non-video frame");
+        ESP_LOGE(TAG, "Received non-video frame in video callback");
         return;
     }
-    
-    ESP_LOGD(TAG, "Received video frame, size: %d bytes", data->data_bytes);
-    
-    // Get frame dimensions
-    int width = data->video_info.width;
-    int height = data->video_info.height;
-    
-    // *** This check might be problematic if video dimensions != buffer dimensions ***
-    // // Update image descriptor if needed (Only if buffer matches frame size)
-    // if (img_dsc.header.w != width || img_dsc.header.h != height) {
-    //     ESP_LOGI(TAG, "Updating image dimensions to %dx%d", width, height);
-    //     img_dsc.header.w = width;
-    //     img_dsc.header.h = height;
-    // }
-    
-    // Copy decoded frame to LVGL buffer (ensure buffer is large enough!)
-    if (data->data_bytes <= img_dsc.data_size) {
-        // Assume buffer format matches decoded frame (RGB565)
-        memcpy((uint8_t *)img_dsc.data, data->data, data->data_bytes);
+    if (!decode_buffer || !img_obj) {
+        ESP_LOGW(TAG, "Callback invoked but decode buffer or image object not ready.");
+        return;
+    }
+
+    esp_err_t ret;
+    int64_t start_time = esp_timer_get_time();
+
+    // Configure JPEG decoding
+    esp_jpeg_image_cfg_t jpeg_cfg = {
+        .indata = data->data,
+        .indata_size = data->data_bytes,
+        .outbuf = decode_buffer,
+        .outbuf_size = JPEG_DECODE_BUFFER_SIZE,
+        .out_format = JPEG_IMAGE_FORMAT_RGB565,
+        .out_scale = JPEG_IMAGE_SCALE_0, // No scaling
+        .flags = {
+            .swap_color_bytes = JPEG_SWAP_COLOR_BYTES,
+        }
+    };
+    esp_jpeg_image_output_t outimg;
+
+    // Decode JPEG frame directly into our LVGL buffer
+    ret = esp_jpeg_decode(&jpeg_cfg, &outimg);
+
+    int64_t decode_time = esp_timer_get_time() - start_time;
+
+    if (ret == ESP_OK) {
+        // Verify output dimensions match expectations (optional but good practice)
+        if (outimg.width != LCD_H_RES || outimg.height != LCD_V_RES) {
+             ESP_LOGW(TAG, "Decoded JPEG dimensions (%dx%d) differ from buffer (%dx%d)",
+                      outimg.width, outimg.height, LCD_H_RES, LCD_V_RES);
+        }
+        ESP_LOGD(TAG, "JPEG Decode OK (%"PRIu32" bytes -> %dx%d), Time: %lld us",
+                 data->data_bytes, outimg.width, outimg.height, decode_time);
+
         // Refresh display - invalidate the specific image object
         // Protect LVGL call with lock when called from another task
-        if(img_obj) {
-            lvgl_port_lock(0); // Add lock
-            lv_obj_invalidate(img_obj);
-            lvgl_port_unlock(); // Add unlock
+        if(lvgl_port_lock(0)) { // Use 0 timeout, we shouldn't block here long
+             // Ensure the image descriptor points to the updated buffer and has correct size
+             // (Size shouldn't change, but dimensions might if JPEG size != screen size)
+             img_dsc.header.w = outimg.width; // Use actual decoded width
+             img_dsc.header.h = outimg.height; // Use actual decoded height
+             img_dsc.data = decode_buffer;
+             lv_img_set_src(img_obj, &img_dsc); // Re-set source in case dimensions changed
+             lv_obj_invalidate(img_obj);
+             lvgl_port_unlock();
+        } else {
+             ESP_LOGW(TAG, "Could not acquire LVGL lock to invalidate image.");
         }
     } else {
-        ESP_LOGE(TAG, "Frame size (%d) too large for allocated buffer (%d)", data->data_bytes, (int)img_dsc.data_size);
+        ESP_LOGE(TAG, "JPEG Decode Failed (%s), Input size: %"PRIu32" bytes, Time: %lld us",
+                 esp_err_to_name(ret), data->data_bytes, decode_time);
+        // Optional: You might want to display a static error image or clear the area
     }
 }
 
@@ -218,7 +266,8 @@ static void avi_play_end_callback(void *arg) {
 static void start_video_playback(const char *filename) {
     ESP_LOGI(TAG, "Attempting video playback: %s", filename);
     esp_err_t ret;
-    
+    video_playback_ended = false; // Reset flag
+
     // Free previous buffer if it exists
     if (decode_buffer != NULL) {
         free(decode_buffer);
@@ -226,113 +275,151 @@ static void start_video_playback(const char *filename) {
         ESP_LOGI(TAG, "Freed previous decode buffer.");
     }
 
-    // Define buffer size (e.g., for 40 lines)
-    // Ensure this buffer is large enough for one decoded frame from the AVI player
-    // Or modify the player/callback to handle smaller chunks if needed.
-    const size_t decode_buffer_height = 40; // Number of lines to buffer
-    const size_t buf_size = LCD_H_RES * decode_buffer_height * sizeof(lv_color_t); 
-    
-    ESP_LOGI(TAG, "Attempting to allocate video decode buffer (size: %zu bytes for %d lines)", buf_size, (int)decode_buffer_height);
-    // Try allocating in Internal DMA RAM first
+    // Allocate buffer for one full decoded frame (RGB565)
+    const size_t buf_size = JPEG_DECODE_BUFFER_SIZE;
+    ESP_LOGI(TAG, "Attempting to allocate video decode buffer (size: %zu bytes for %dx%d)", buf_size, LCD_H_RES, LCD_V_RES);
+
+    // Try allocating in Internal DMA RAM first (often faster for LCD)
     decode_buffer = heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (decode_buffer == NULL) {
         ESP_LOGW(TAG, "Failed to allocate decode buffer in Internal DMA RAM, trying PSRAM...");
-        decode_buffer = heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM); 
+        // PSRAM is a fallback, ensure it's enabled and working if you hit this
+        decode_buffer = heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM);
         if (decode_buffer == NULL) {
              ESP_LOGE(TAG, "Failed to allocate image buffer in PSRAM as well. Cannot play video.");
-             return;
+             return; // Cannot proceed
         }
         ESP_LOGI(TAG, "Allocated decode buffer in PSRAM.");
     } else {
         ESP_LOGI(TAG, "Allocated decode buffer in Internal DMA RAM.");
     }
-    
-    // Initialize image descriptor with the buffer we allocated
-    img_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-    img_dsc.header.w = LCD_H_RES; 
-    img_dsc.header.h = decode_buffer_height; // Height matches allocated buffer
-    img_dsc.header.stride = LCD_H_RES * sizeof(lv_color_t);
-    img_dsc.data_size = buf_size; // Size matches allocated buffer
-    img_dsc.data = decode_buffer;
-    
-    // Ensure LVGL UI operations are protected by lock
-    lvgl_port_lock(0);
-    // Create or update image object
-    if (img_obj == NULL) {
-        ESP_LOGI(TAG, "Creating image object");
-        lv_obj_t *scr = lv_disp_get_scr_act(disp_handle);
-        if (scr) {
-             img_obj = lv_img_create(scr);
-             if (img_obj) {
-                 lv_obj_center(img_obj); // Center the image display area
-                 ESP_LOGI(TAG, "Image object created and centered.");
-             } else {
-                  ESP_LOGE(TAG, "Failed to create image object!");
-             }
-        } else {
-            ESP_LOGE(TAG, "Failed to get active screen for image object!");
-        }
-    }
-    // Set image data source (even if img_obj creation failed, try setting src)
-    if (img_obj) {
-       lv_img_set_src(img_obj, &img_dsc);
-       ESP_LOGI(TAG, "Image source set.");
-    }
-    lvgl_port_unlock();
-    
-    // Reset playback status
-    video_playback_ended = false;
-    
-    // Initialize AVI player
-    // Use the defined buffer size
-    const size_t player_buffer_size = AVI_PLAYER_BUFFER_SIZE; 
-    ESP_LOGI(TAG, "Initializing AVI player with buffer size: %zu", player_buffer_size);
-    avi_player_config_t config = {
-        .buffer_size = player_buffer_size, 
-        .video_cb = video_write_callback,
-        .audio_cb = audio_write_callback,
-        .audio_set_clock_cb = audio_set_clock_callback,
-        .avi_play_end_cb = avi_play_end_callback,
-    };
-    
-    ret = avi_player_init(config);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize AVI player: %s", esp_err_to_name(ret));
-        // Clean up allocated buffer if player init fails
-        if (decode_buffer) {
-            free(decode_buffer);
-            decode_buffer = NULL;
-        }
-        return;
-    }
-    ESP_LOGI(TAG, "AVI player initialized successfully.");
-    
-    // Play the file
-    ESP_LOGI(TAG, "Calling avi_player_play_from_file: %s", filename);
-    errno = 0; // Reset errno before the call
-    ret = avi_player_play_from_file(filename);
-    ESP_LOGI(TAG, "avi_player_play_from_file returned: %s (0x%x)", esp_err_to_name(ret), ret); // Log return value
-    if (ret != ESP_OK) {
-        // Log errno if the call failed
-        ESP_LOGE(TAG, "Failed to start AVI playback: %s, errno: %d (%s)", 
-                 esp_err_to_name(ret), errno, strerror(errno)); 
-        avi_player_deinit();
-        // Clean up allocated buffer if playback start fails
-        if (decode_buffer) {
-            free(decode_buffer);
-            decode_buffer = NULL;
-        }
-        return;
+    // Zero the buffer initially (optional, but can prevent garbage display before first frame)
+    memset(decode_buffer, 0, buf_size);
+
+    // Ensure LVGL is ready and we have a display
+    if (!disp_handle) {
+         ESP_LOGE(TAG, "LVGL display not ready. Cannot create image object.");
+         free(decode_buffer); // Clean up allocated buffer
+         decode_buffer = NULL;
+         return;
     }
 
-    ESP_LOGI(TAG, "AVI playback successfully started.");
+    // --- Initialize LVGL Image Object ---
+    // Lock LVGL access as we're modifying the UI potentially from a different task context
+    if (lvgl_port_lock(0)) {
+        // If image object already exists, maybe delete or update it?
+        // For simplicity, let's assume we create it once or delete/recreate here.
+        if (img_obj) {
+            ESP_LOGW(TAG, "Deleting existing image object before starting new playback.");
+            lv_obj_del(img_obj);
+            img_obj = NULL;
+        }
+
+        // Setup image descriptor - dimensions might be updated later by callback if video!=screen size
+        img_dsc.header.cf = LV_COLOR_FORMAT_RGB565; // Color Format: RGB565 (True Color)
+        img_dsc.header.w = LCD_H_RES;             // Initial Width
+        img_dsc.header.h = LCD_V_RES;             // Initial Height
+        // img_dsc.header.always_zero = 0;        // LVGL sets this
+        // img_dsc.header.reserved = 0;           // LVGL sets this
+        img_dsc.data_size = buf_size;             // Size of the buffer in bytes
+        img_dsc.data = decode_buffer;             // Pointer to the buffer
+
+        // Create the image object on the active screen
+        lv_obj_t *scr = lv_disp_get_scr_act(disp_handle);
+        if (!scr) {
+             ESP_LOGE(TAG, "Failed to get active screen!");
+             lvgl_port_unlock();
+             free(decode_buffer);
+             decode_buffer = NULL;
+             return;
+        }
+        img_obj = lv_img_create(scr);
+        if (!img_obj) {
+            ESP_LOGE(TAG, "Failed to create LVGL image object!");
+            lvgl_port_unlock();
+            free(decode_buffer);
+            decode_buffer = NULL;
+            return;
+        }
+        lv_img_set_src(img_obj, &img_dsc); // Set the source using our descriptor
+        lv_obj_align(img_obj, LV_ALIGN_CENTER, 0, 0); // Center the image
+
+        ESP_LOGI(TAG, "LVGL image object created and configured.");
+        lvgl_port_unlock();
+    } else {
+        ESP_LOGE(TAG, "Failed to acquire LVGL lock to create image object.");
+        free(decode_buffer); // Clean up allocated buffer
+        decode_buffer = NULL;
+        return; // Cannot create UI elements
+    }
+
+    // --- Initialize AVI Player ---
+    avi_player_config_t avi_config = {
+        .buffer_size = AVI_PLAYER_BUFFER_SIZE,
+        .priority = 5,
+        .coreID = 1, // Consider running player on a different core than LVGL if possible
+        .video_cb = video_write_callback,
+        .audio_cb = audio_write_callback, // Set even if not used for now
+        .audio_set_clock_cb = audio_set_clock_callback, // Set even if not used for now
+        .avi_play_end_cb = avi_play_end_callback,
+        .user_data = NULL // Or pass 'img_obj' if needed in callbacks (careful with task safety)
+    };
+
+    ret = avi_player_init(avi_config);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize AVI player: %s", esp_err_to_name(ret));
+        // Clean up LVGL object and buffer
+        if (lvgl_port_lock(0)) {
+             if(img_obj) lv_obj_del(img_obj);
+             img_obj = NULL;
+            lvgl_port_unlock();
+        }
+        free(decode_buffer);
+        decode_buffer = NULL;
+        return;
+    }
+    ESP_LOGI(TAG, "AVI player initialized.");
+
+    // --- Start Playback ---
+    ESP_LOGI(TAG, "Calling avi_player_play_from_file with: %s", filename);
+    ret = avi_player_play_from_file(filename);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start AVI playback: %s", esp_err_to_name(ret));
+        // Player init succeeded but play failed, need to deinit player
+        avi_player_deinit();
+        // Clean up LVGL object and buffer
+        if (lvgl_port_lock(0)) {
+             if(img_obj) lv_obj_del(img_obj);
+             img_obj = NULL;
+            lvgl_port_unlock();
+        }
+        free(decode_buffer);
+        decode_buffer = NULL;
+    } else {
+        ESP_LOGI(TAG, "AVI playback started successfully.");
+    }
 }
+
+// Simple task to handle LVGL timers - Not needed if using esp_lvgl_port
+// static void lvgl_handler_task(void *pvParameters)
+// {
+//     while (1) {
+//         uint32_t time_till_next = lv_timer_handler();
+//         vTaskDelay(pdMS_TO_TICKS(time_till_next));
+//     }
+// }
 
 void app_main(void)
 {
-    // *** Initialize Shared SPI Bus (SPI3) ONCE, WITH DMA and limited max_transfer_sz ***
-    ESP_LOGI(TAG, "Initialize Shared SPI bus (SPI%d) WITH DMA", LCD_SPI_HOST);
-    const spi_bus_config_t buscfg = {
+    ESP_LOGI(TAG, "Starting app_main");
+
+    // Create Mutex for SPI bus protection - REMOVED
+    // spi_mutex = xSemaphoreCreateMutex();
+    // if (spi_mutex == NULL) { ... }
+    // ESP_LOGI(TAG, "SPI Mutex created.");
+
+    // Initialize common SPI bus
+    spi_bus_config_t buscfg={
         .sclk_io_num = LCD_PIN_NUM_SCLK,    
         .mosi_io_num = LCD_PIN_NUM_MOSI,    
         .miso_io_num = SD_PIN_NUM_MISO,     
@@ -385,7 +472,7 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_SPI_HOST, &io_config, &io_handle));
 
     ESP_LOGI(TAG, "Install GC9A01 panel driver");
-    esp_lcd_panel_handle_t panel_handle = NULL;
+    esp_lcd_panel_handle_t panel_handle = NULL; // Make local again
     const esp_lcd_panel_dev_config_t panel_config = {
        .reset_gpio_num = LCD_PIN_NUM_RST,
        .rgb_endian = LCD_RGB_ENDIAN_BGR,
@@ -408,29 +495,31 @@ void app_main(void)
 
     // *** Initialize LVGL using esp_lvgl_port ***
     ESP_LOGI(TAG, "Initialize LVGL port");
-    const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
+    const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG(); // Use default config
+    ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg)); // Initialize the port
 
+    // *** Register display driver using esp_lvgl_port ***
     ESP_LOGI(TAG, "Register display driver to LVGL port");
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io_handle,
         .panel_handle = panel_handle,
-        // Correct buffer size calculation
-        .buffer_size = LCD_H_RES * 40 * sizeof(lv_color_t), 
+        .buffer_size = LCD_H_RES * 40 * sizeof(lv_color_t), // Example buffer size
         .double_buffer = true,
         .hres = LCD_H_RES,
         .vres = LCD_V_RES,
         .monochrome = false,
         .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = true },
         .flags = { 
-            // *** Enable DMA flag for LVGL buffer transfers ***
             .buff_dma = true, 
-            .buff_spiram = false, // Still use internal RAM buffers
             .swap_bytes = true 
         }
     };
-    disp_handle = lvgl_port_add_disp(&disp_cfg);
-    if (disp_handle == NULL) { /* Error handling */ }
+    disp_handle = lvgl_port_add_disp(&disp_cfg); // Let the port handle driver registration
+    if (disp_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to add LVGL display using esp_lvgl_port!");
+        // Handle error
+        return; // Or halt
+    }
 
     // *** Simple Test UI (or SD status) ***
     ESP_LOGI(TAG, "Create simple test label");
@@ -466,7 +555,7 @@ void app_main(void)
 
     ESP_LOGI(TAG, "Starting main loop");
     while (1) {
-        lv_timer_handler();
-        vTaskDelay(pdMS_TO_TICKS(10)); 
+        // lv_timer_handler(); // Now handled by lvgl_handler_task
+        vTaskDelay(pdMS_TO_TICKS(1000)); // Main task can sleep longer
     }
 }

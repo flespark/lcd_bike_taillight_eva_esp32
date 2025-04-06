@@ -26,5 +26,7 @@ software guideline:
 - project build with ESP IDF, use accessible component ESP register as possible.
 - suggested code should refer to example code of component, do not use assumed function
 
-codebase understand:
+codebase acknowedge:
 - index all codebase build for target that list in compile db @build/compile_commands.json
+- screen driver using esp_lcd_gc9a01 (a IDF component)
+- GUI using esp_lvgl_port (a IDF component) that based config with LVGL9.2
