@@ -18,4 +18,4 @@ endif()
 
 idf_component_register(SRCS ${srcs}
                        INCLUDE_DIRS include
-                       PRIV_REQUIRES soc esp_timer esp_mm)
+                       PRIV_REQUIRES soc esp_timer esp_mm esp_driver_sdspi_rev)
