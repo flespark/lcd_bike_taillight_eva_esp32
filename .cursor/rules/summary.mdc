@@ -28,6 +28,7 @@ software guideline:
 
 codebase acknowedge:
 - index all codebase build for target that list in compile db @build/compile_commands.json
+- for linter error, because using clangd as linter which refer to compile db that generate by build process. So linter could not recognize added component before build.
 - only use exist API by check added IDF component in CMake, and DO NOT remove them.
 - screen driver using esp_lcd_gc9a01 (a IDF component)
 - GUI using esp_lvgl_port (a IDF component) that based config with LVGL9.2
