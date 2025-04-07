@@ -14,6 +14,7 @@
 #include "esp_err.h"
 #include "esp_check.h"
 #include "esp_lvgl_port.h"
+#include "esp_heap_caps.h"
 
 #include "avifile.h"
 #include "avi_player.h"
@@ -560,8 +561,16 @@ esp_err_t avi_player_init(avi_player_config_t config)
         s_avi->config.priority = 5;
     }
 
-    s_avi->avi_data.pbuffer = malloc(s_avi->config.buffer_size);
-    ESP_RETURN_ON_FALSE(s_avi->avi_data.pbuffer != NULL, ESP_ERR_NO_MEM, TAG, "Cannot alloc memory for player");
+    // s_avi->avi_data.pbuffer = malloc(s_avi->config.buffer_size); // OLD allocation
+    // Allocate aligned buffer, preferably in internal DMA-capable memory
+    s_avi->avi_data.pbuffer = heap_caps_aligned_alloc(s_avi->config.buffer_size, 16, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (s_avi->avi_data.pbuffer == NULL) {
+        ESP_LOGW(TAG, "Failed to allocate aligned buffer in Internal DMA RAM, trying default...");
+        // Fallback to default allocation strategy if internal DMA fails
+        s_avi->avi_data.pbuffer = heap_caps_aligned_alloc(s_avi->config.buffer_size, 16, MALLOC_CAP_DEFAULT);
+    }
+
+    ESP_RETURN_ON_FALSE(s_avi->avi_data.pbuffer != NULL, ESP_ERR_NO_MEM, TAG, "Cannot alloc aligned memory for player buffer");
 
     esp_timer_create_args_t timer = {0};
     timer.arg = NULL;
@@ -602,7 +611,8 @@ esp_err_t avi_player_deinit(void)
     }
 
     if (s_avi->avi_data.pbuffer != NULL) {
-        free(s_avi->avi_data.pbuffer);
+        // free(s_avi->avi_data.pbuffer); // OLD free
+        heap_caps_free(s_avi->avi_data.pbuffer); // Use heap_caps_free for aligned memory - ADDED
         s_avi->avi_data.pbuffer = NULL;
     }
 
