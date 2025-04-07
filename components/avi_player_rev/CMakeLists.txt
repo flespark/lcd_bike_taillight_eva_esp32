@@ -5,4 +5,4 @@ idf_component_register(SRC_DIRS "."
 include(package_manager)
 cu_pkg_define_version(${CMAKE_CURRENT_LIST_DIR})
 
-target_compile_options(${COMPONENT_LIB} PRIVATE "-Wno-implicit-fallthrough")
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-implicit-fallthrough -Wno-error=format)

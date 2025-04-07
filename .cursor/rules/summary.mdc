@@ -28,5 +28,8 @@ software guideline:
 
 codebase acknowedge:
 - index all codebase build for target that list in compile db @build/compile_commands.json
+- only use exist API by check added IDF component in CMake, and DO NOT remove them.
 - screen driver using esp_lcd_gc9a01 (a IDF component)
 - GUI using esp_lvgl_port (a IDF component) that based config with LVGL9.2
+- video file decode using sdmmc, fatfs, avi_player(adapted), esp_jpeg
+- a Arduino code @doc/factory.ino for factory testing that are primariy reference and hardware compatibility

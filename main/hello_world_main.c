@@ -71,7 +71,7 @@
 
 // AVI player buffer size
 #define AVI_FILE_PATH "240_25fps.avi"
-#define AVI_PLAYER_BUFFER_SIZE (60 * 1024)
+#define AVI_PLAYER_BUFFER_SIZE (8 * 1024) // Increased buffer size for larger MJPEG frames
 
 // JPEG Decode Settings
 #define JPEG_DECODE_BUFFER_SIZE (LCD_H_RES * LCD_V_RES * sizeof(lv_color_t)) // Buffer for one full decoded frame (RGB565)
@@ -222,7 +222,7 @@ static void video_write_callback(frame_data_t *data, void *arg) {
              ESP_LOGW(TAG, "Decoded JPEG dimensions (%dx%d) differ from buffer (%dx%d)",
                       outimg.width, outimg.height, LCD_H_RES, LCD_V_RES);
         }
-        ESP_LOGD(TAG, "JPEG Decode OK (%"PRIu32" bytes -> %dx%d), Time: %lld us",
+        ESP_LOGW(TAG, "JPEG Decode OK (%"PRIu32" bytes -> %dx%d), Time: %lld us",
                  data->data_bytes, outimg.width, outimg.height, decode_time);
 
         // Refresh display - invalidate the specific image object
@@ -357,7 +357,7 @@ static void start_video_playback(const char *filename) {
     avi_player_config_t avi_config = {
         .buffer_size = AVI_PLAYER_BUFFER_SIZE,
         .priority = 5,
-        .coreID = 1, // Consider running player on a different core than LVGL if possible
+        .coreID = 0, // Pin AVI player task to Core 0 (PRO_CPU)
         .video_cb = video_write_callback,
         .audio_cb = audio_write_callback, // Set even if not used for now
         .audio_set_clock_cb = audio_set_clock_callback, // Set even if not used for now

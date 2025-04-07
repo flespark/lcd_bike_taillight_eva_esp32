@@ -89,10 +89,17 @@ static uint32_t read_frame(avi_data_t *avi, uint8_t *buffer, uint32_t length, ui
     } else if (avi->mode == PLAY_FILE) {
         // Protect file access with LVGL lock/unlock
         lvgl_port_lock(portMAX_DELAY);
-        ESP_LOGD(TAG, "LVGL port locked for fread chunk head");
-        fread(&head, sizeof(AVI_CHUNK_HEAD), 1, avi->file.avi_file);
-        lvgl_port_unlock();
-        ESP_LOGD(TAG, "LVGL port unlocked after fread chunk head");
+        ESP_LOGD(TAG, "LVGL port locked for reading frame header and data");
+
+        // Read header first
+        size_t head_bytes_read = fread(&head, 1, sizeof(AVI_CHUNK_HEAD), avi->file.avi_file);
+        if (head_bytes_read != sizeof(AVI_CHUNK_HEAD)) {
+            ESP_LOGE(TAG, "fread failed to read chunk head (expected %zu, got %zu)", sizeof(AVI_CHUNK_HEAD), head_bytes_read);
+            lvgl_port_unlock(); // Unlock on error
+            ESP_LOGD(TAG, "LVGL port unlocked after head read error");
+            return 0; // Indicate error
+        }
+        // ESP_LOGD(TAG, "LVGL port unlocked after fread chunk head"); // Removed unlock here
     }
 
     if (head.FourCC) {
@@ -114,20 +121,26 @@ static uint32_t read_frame(avi_data_t *avi, uint8_t *buffer, uint32_t length, ui
     } else if (avi->mode == PLAY_FILE) {
         if (length < head.size) {
             ESP_LOGE(TAG, "frame size %"PRIu32" exceeds available buffer %"PRIu32"", head.size, length);
-            // Attempt to resume LVGL even on error path
-            // lvgl_port_resume(); // Resume was already called after reading head
+            lvgl_port_unlock(); // Unlock on error
+            ESP_LOGD(TAG, "LVGL port unlocked after buffer size error");
             return 0;
         }
-        // Protect file access with LVGL lock/unlock
-        lvgl_port_lock(portMAX_DELAY);
-        ESP_LOGD(TAG, "LVGL port locked for fread frame data (size: %"PRIu32")", head.size);
+        // Protect file access with LVGL lock/unlock - lock already acquired
+        // lvgl_port_lock(portMAX_DELAY); // Removed lock here
+        // ESP_LOGD(TAG, "LVGL port locked for fread frame data (size: %"PRIu32")", head.size); // Adjusted log
+        ESP_LOGD(TAG, "Reading frame data (size: %"PRIu32")", head.size);
+
         size_t bytes_read = fread(buffer, 1, head.size, avi->file.avi_file);
-        lvgl_port_unlock();
-        ESP_LOGD(TAG, "LVGL port unlocked after fread frame data");
+        // Unlock after reading data (or on error below)
         if (bytes_read != head.size) {
             ESP_LOGE(TAG, "fread failed to read full frame (expected %"PRIu32", got %zu)", head.size, bytes_read);
+            lvgl_port_unlock(); // Unlock on error
+            ESP_LOGD(TAG, "LVGL port unlocked after frame read error");
             return 0; // Indicate error
         }
+        // Unlock here after successful reads
+        lvgl_port_unlock();
+        ESP_LOGD(TAG, "LVGL port unlocked after successful frame read");
     }
 
     return head.size;
@@ -533,6 +546,8 @@ static void esp_timer_cb(void *arg)
 
 esp_err_t avi_player_init(avi_player_config_t config)
 {
+    esp_log_level_set(TAG, ESP_LOG_DEBUG);
+
     ESP_LOGI(TAG, "AVI Player Version: %d.%d.%d", AVI_PLAYER_REV_VER_MAJOR, AVI_PLAYER_REV_VER_MINOR, AVI_PLAYER_REV_VER_PATCH);
     ESP_RETURN_ON_FALSE(s_avi == NULL, ESP_ERR_INVALID_STATE, TAG, "avi player already initialized");
     s_avi = (avi_player_handle_t *)calloc(1, sizeof(avi_player_handle_t));
