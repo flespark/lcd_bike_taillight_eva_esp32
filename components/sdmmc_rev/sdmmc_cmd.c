@@ -661,23 +661,24 @@ esp_err_t sdmmc_read_sectors_dma(sdmmc_card_t* card, void* dst,
     uint32_t status = 0;
     esp_err_t err = sdmmc_send_cmd(card, &cmd); // <<< Call sdmmc_send_cmd >>>
     t_after_send_cmd = esp_timer_get_time();    // <<< Time after sdmmc_send_cmd
-    
+
     // --- Temporarily Remove Status Check --- 
     /*
     esp_err_t err_cmd13 = sdmmc_send_cmd_send_status(card, &status); // <<< Call sdmmc_send_cmd_send_status >>>
     t_after_send_status = esp_timer_get_time(); // <<< Time after sdmmc_send_cmd_send_status
 
+    // Original error handling using err_cmd13
     if (err != ESP_OK) {
         if (err_cmd13 == ESP_OK) { // Check if status check itself succeeded despite main error
              ESP_LOGE(TAG, "%s: sdmmc_send_cmd returned 0x%x, status 0x%" PRIx32, __func__, err, status);
         } else {
              ESP_LOGE(TAG, "%s: sdmmc_send_cmd returned 0x%x, failed to get status (0x%x)", __func__, err, err_cmd13);
         }
-        // <<< Log durations even on error >>>
-        int64_t total_us_err = t_after_send_status - t_start; // Use status time if available
+        // Log durations even on error
+        int64_t total_us_err = t_after_send_status - t_start; 
         int64_t send_cmd_us_err = t_after_send_cmd - t_start;
         int64_t send_status_us_err = t_after_send_status - t_after_send_cmd;
-        ESP_LOGI(TAG, "sdmmc_read_sectors_dma(%zu sectors) ERROR: Total=%lld us, SendCmd=%lld us, SendStatus=%lld us",
+        ESP_LOGD(TAG, "sdmmc_read_sectors_dma(%zu sectors) ERROR: Total=%lld us, SendCmd=%lld us, SendStatus=%lld us",
                  block_count, total_us_err, send_cmd_us_err, send_status_us_err);
         return err;
     }
@@ -688,14 +689,14 @@ esp_err_t sdmmc_read_sectors_dma(sdmmc_card_t* card, void* dst,
     // Check original error only
      if (err != ESP_OK) {
         ESP_LOGE(TAG, "%s: sdmmc_send_cmd returned 0x%x (status check skipped)", __func__, err);
-         // <<< Log durations on error (without status check time) >>>
+         // Log durations on error (without status check time)
         int64_t total_us_err = t_after_send_cmd - t_start; 
         int64_t send_cmd_us_err = t_after_send_cmd - t_start;
-        ESP_LOGI(TAG, "sdmmc_read_sectors_dma(%zu sectors) ERROR: Total=%lld us, SendCmd=%lld us (Status Skipped)",
+        ESP_LOGD(TAG, "sdmmc_read_sectors_dma(%zu sectors) ERROR: Total=%lld us, SendCmd=%lld us (Status Skipped)",
                  block_count, total_us_err, send_cmd_us_err);
         return err;
     }
-    // --- End Remove --- 
+    // --- End Remove Status Check Logic --- 
 
     /* SD mode: wait for the card to become idle based on R1 status */
     if (!host_is_spi(card)) {
@@ -724,7 +725,7 @@ esp_err_t sdmmc_read_sectors_dma(sdmmc_card_t* card, void* dst,
     int64_t send_cmd_us = t_after_send_cmd - t_start;
     int64_t send_status_us = t_after_send_status - t_after_send_cmd;
     int64_t wait_idle_us = t_after_wait - t_after_send_status;
-    ESP_LOGI(TAG, "sdmmc_read_sectors_dma(%zu sectors): Total=%lld us, SendCmd=%lld us, SendStatus=%lld us, WaitIdle=%lld us",
+    ESP_LOGD(TAG, "sdmmc_read_sectors_dma(%zu sectors): Total=%lld us, SendCmd=%lld us, SendStatus=%lld us, WaitIdle=%lld us",
              block_count, total_us, send_cmd_us, send_status_us, wait_idle_us);
     // <<< End Log durations >>>
 

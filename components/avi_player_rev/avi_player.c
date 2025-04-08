@@ -547,7 +547,7 @@ static void esp_timer_cb(void *arg)
 
 esp_err_t avi_player_init(avi_player_config_t config)
 {
-    esp_log_level_set(TAG, ESP_LOG_DEBUG);
+    // esp_log_level_set(TAG, ESP_LOG_DEBUG);
 
     ESP_LOGI(TAG, "AVI Player Version: %d.%d.%d", AVI_PLAYER_REV_VER_MAJOR, AVI_PLAYER_REV_VER_MINOR, AVI_PLAYER_REV_VER_PATCH);
     ESP_RETURN_ON_FALSE(s_avi == NULL, ESP_ERR_INVALID_STATE, TAG, "avi player already initialized");

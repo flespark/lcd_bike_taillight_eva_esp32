@@ -20,7 +20,7 @@ hardware specifications:
 - 2 user button
 - CH343X USB to serial for download and communication
 - detail of pin connection ref to @doc/hardware_diagram.png
-- the board manufacturer provide a arduino code @doc/factory.ino that run as expected
+- the board manufacturer provide a arduino code @doc/factory that run mjpeg player smoothly
 
 software guideline:
 - project build with ESP IDF, use accessible component ESP register as possible.

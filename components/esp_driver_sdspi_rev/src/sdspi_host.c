@@ -223,6 +223,7 @@ static esp_err_t configure_spi_dev(slot_info_t *slot, int clock_speed_hz)
 
 esp_err_t sdspi_host_init(void)
 {
+    // esp_log_level_set(TAG, ESP_LOG_VERBOSE);
     return ESP_OK;
 }
 
@@ -451,7 +452,6 @@ cleanup:
     }
     free(slot);
     return ret;
-
 }
 
 esp_err_t sdspi_host_start_command(sdspi_dev_handle_t handle, sdspi_hw_cmd_t *cmd, void *data,
@@ -464,20 +464,36 @@ esp_err_t sdspi_host_start_command(sdspi_dev_handle_t handle, sdspi_hw_cmd_t *cm
     if (card_missing(slot)) {
         return ESP_ERR_NOT_FOUND;
     }
-    // save some parts of cmd, as its contents will be overwritten
-    int cmd_index = cmd->cmd_index;
+
+    // <<< Store original command index >>>
+    int original_cmd_index = cmd->cmd_index;
     uint32_t cmd_arg;
     memcpy(&cmd_arg, cmd->arguments, sizeof(cmd_arg));
     cmd_arg = __builtin_bswap32(cmd_arg);
     ESP_LOGV(TAG, "%s: slot=%i, CMD%d, arg=0x%08"PRIx32" flags=0x%x, data=%p, data_size=%"PRIu32" crc=0x%02x",
-             __func__, handle, cmd_index, cmd_arg, flags, data, data_size, cmd->crc7);
+             __func__, handle, original_cmd_index, cmd_arg, flags, data, data_size, cmd->crc7);
 
+    // <<< Timing: Bus Acquire >>>
+    int64_t t_before_acquire = esp_timer_get_time();
     spi_device_acquire_bus(slot->spi_handle, portMAX_DELAY);
-    poll_busy(slot, 40, true);
+    int64_t t_after_acquire = esp_timer_get_time();
+    ESP_LOGD(TAG, "Bus acquire took %lld us", t_after_acquire - t_before_acquire);
+
+    // <<< Restore initial poll_busy >>>
+    // Remove comment start /*
+    // <<< Timing for the initial poll_busy >>>
+    int64_t t_before_initial_poll = esp_timer_get_time();
+    ESP_LOGD(TAG, "Initial poll_busy (timeout=40ms) starting...");
+    poll_busy(slot, 40, true); // <<< This call is now active again
+    int64_t t_after_initial_poll = esp_timer_get_time();
+    ESP_LOGD(TAG, "Initial poll_busy took %lld us", t_after_initial_poll - t_before_initial_poll);
+    // <<< End Timing >>>
+    // Remove comment end */
+    // ESP_LOGW(TAG, "Initial poll_busy call skipped (Experimental!)"); // Keep this commented out
 
     // For CMD0, clock out 80 cycles to help the card enter idle state,
     // *before* CS is asserted.
-    if (cmd_index == MMC_GO_IDLE_STATE) {
+    if (original_cmd_index == MMC_GO_IDLE_STATE) {
         go_idle_clockout(slot);
     }
     // actual transaction
@@ -498,14 +514,18 @@ esp_err_t sdspi_host_start_command(sdspi_dev_handle_t handle, sdspi_hw_cmd_t *cm
     }
     cs_high(slot);
 
+    // <<< Timing: Bus Release >>>
+    int64_t t_before_release = esp_timer_get_time();
     release_bus(slot);
     spi_device_release_bus(slot->spi_handle);
+    int64_t t_after_release = esp_timer_get_time();
+    ESP_LOGD(TAG, "Bus release took %lld us", t_after_release - t_before_release);
 
     if (ret != ESP_OK) {
-        ESP_LOGD(TAG, "%s: cmd=%d error=0x%x", __func__, cmd_index, ret);
+        ESP_LOGD(TAG, "%s: cmd=%d error=0x%x", __func__, original_cmd_index, ret);
     } else {
         // Update internal state when some commands are sent successfully
-        if (cmd_index == SD_CRC_ON_OFF) {
+        if (original_cmd_index == SD_CRC_ON_OFF) {
             slot->data_crc_enabled = (uint8_t) cmd_arg;
             ESP_LOGD(TAG, "data CRC set=%d", slot->data_crc_enabled);
         }
@@ -715,12 +735,24 @@ static esp_err_t shift_cmd_response(sdspi_hw_cmd_t* cmd, int sent_bytes)
 static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cmd,
                                            uint8_t *data, uint32_t rx_length, bool need_stop_command)
 {
+    // <<< Store original command index before buffer is overwritten >>>
+    int original_cmd_index = cmd->cmd_index;
+
+    // <<< Timing: Initial command TX/RX >>>
+    int64_t t_before_cmd_txrx = 0, t_after_cmd_txrx = 0;
+    
     spi_transaction_t t_command = {
         .length = (SDSPI_CMD_R1_SIZE + SDSPI_RESPONSE_MAX_DELAY) * 8,
         .tx_buffer = cmd,
         .rx_buffer = cmd,
     };
+    
+    ESP_LOGD(TAG, "Sending CMD%d + reading response...", original_cmd_index);
+    t_before_cmd_txrx = esp_timer_get_time();
     esp_err_t ret = spi_device_polling_transmit(slot->spi_handle, &t_command);
+    t_after_cmd_txrx = esp_timer_get_time();
+    ESP_LOGD(TAG, "CMD%d TX/RX poll took %lld us", original_cmd_index, t_after_cmd_txrx - t_before_cmd_txrx);
+
     if (ret != ESP_OK) {
         return ret;
     }
@@ -742,6 +774,11 @@ static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cm
         return ESP_ERR_TIMEOUT;
     }
 
+    // <<< Timing: Poll for data token >>>
+    int64_t t_before_data_poll = 0, t_after_data_poll = 0;
+    // <<< Timing: Actual data transfer >>>
+    int64_t t_before_data_tx = 0, t_after_data_tx = 0;
+
     while (rx_length > 0) {
         size_t extra_data_size = 0;
         const uint8_t* extra_data_ptr = NULL;
@@ -758,13 +795,21 @@ static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cm
 
         if (need_poll) {
             // Wait for data to be ready
+            ESP_LOGD(TAG, "Polling for data token..."); 
+            t_before_data_poll = esp_timer_get_time(); 
             ret = poll_data_token(slot, cmd_u8 + SDSPI_CMD_R1_SIZE, &extra_data_size, cmd->timeout_ms);
+            t_after_data_poll = esp_timer_get_time(); 
             if (ret != ESP_OK) {
+                 ESP_LOGE(TAG, "poll_data_token failed after %lld us", t_after_data_poll - t_before_data_poll); 
                 return ret;
             }
+            ESP_LOGD(TAG, "Data token found after %lld us", t_after_data_poll - t_before_data_poll); 
             if (extra_data_size) {
                 extra_data_ptr = cmd_u8 + SDSPI_CMD_R1_SIZE;
             }
+        } else {
+             t_before_data_poll = t_after_data_poll = esp_timer_get_time();
+             ESP_LOGD(TAG, "Data token already received during cmd response read.");
         }
 
         // Arrange RX buffer
@@ -784,7 +829,12 @@ static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cm
             .tx_buffer = rx_data
         };
 
+        ESP_LOGD(TAG, "Starting data block transfer (%zu bytes)...", will_receive + receive_extra_bytes);
+        t_before_data_tx = esp_timer_get_time();
         ret = spi_device_transmit(slot->spi_handle, &t_data);
+        t_after_data_tx = esp_timer_get_time();
+        ESP_LOGD(TAG, "Data block transfer took %lld us", t_after_data_tx - t_before_data_tx);
+
         if (ret != ESP_OK) {
             return ret;
         }

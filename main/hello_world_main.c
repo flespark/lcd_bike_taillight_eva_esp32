@@ -35,7 +35,6 @@
 #include "esp_heap_caps.h"
 #include "esp_check.h"
 #include "esp_lvgl_port.h"
-#include "sd_perf_test.h" // <<< ADDED INCLUDE for the new test file
 #include "esp_task_wdt.h"  // Include watchdog header - Re-add if needed elsewhere, removed by user previously
 #include <assert.h> // <<< Add include for assert
 // #include "freertos/semphr.h" // Remove Semaphore header
@@ -80,11 +79,6 @@
 #define JPEG_DECODE_BUFFER_SIZE (LCD_H_RES * LCD_V_RES * sizeof(lv_color_t)) // Buffer for one full decoded frame (RGB565)
 #define JPEG_SWAP_COLOR_BYTES 1 // Set to 1 if display requires RGB565 byte swap
 
-// --- ADDED: Globals for PSRAM AVI buffer ---
-static uint8_t *avi_psram_buffer = NULL;
-static size_t avi_psram_size = 0;
-// --- END ADDED ---
-
 // Handle for the new decoder
 static jpeg_dec_handle_t decoder_handle = NULL;
 
@@ -109,7 +103,6 @@ static bool video_playback_ended = false;
 // static void lvgl_tick_cb(void *arg) { ... }
 
 static sdmmc_card_t* sdcard_test(void);
-static void start_video_playback(void);
 static void video_write_callback(frame_data_t *data, void *arg);
 static void audio_write_callback(frame_data_t *data, void *arg);
 static void audio_set_clock_callback(uint32_t rate, uint32_t bits_cfg, uint32_t ch, void *arg);
@@ -118,7 +111,7 @@ static void avi_play_end_callback(void *arg);
 // Function prototypes
 static sdmmc_card_t* sdcard_test(void);
 // static void test_raw_spi_read(spi_host_device_t host_id); // <<< Moved to sd_perf_test.h
-static void start_video_playback(void);
+static void start_video_playback(const char *filename);
 static void video_write_callback(frame_data_t *data, void *arg);
 
 // Remove custom flush callback
@@ -141,7 +134,8 @@ static sdmmc_card_t* sdcard_test(void)
     // Configure the host struct to use the correct slot ID (pre-initialized bus)
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = LCD_SPI_HOST; // Use the bus initialized in app_main (SPI3)
-    host.max_freq_khz = 10000; // <<< Ensure 10MHz is set
+    // Explicitly request 40 MHz (High Speed)
+    host.max_freq_khz = SDMMC_FREQ_DEFAULT; // <<< ENSURE THIS LINE IS ACTIVE >>>
 
     // This initializes the slot without card detect (CD) and write protect (WP) signals.
     sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
@@ -162,7 +156,7 @@ static sdmmc_card_t* sdcard_test(void)
     }
     ESP_LOGI(TAG, "Filesystem mounted (esp_vfs_fat_sdspi_mount success)");
 
-    // Card has been initialized, print its properties
+    // Card has been initialized, print its properties <<< ENSURE THIS IS CALLED >>>
     sdmmc_card_print_info(stdout, card);
 
     // --- File Operations Test ---
@@ -256,7 +250,7 @@ static void video_write_callback(frame_data_t *data, void *arg) {
 
     if (ret == ESP_OK) {
         // Dimensions are already in header_info from parse_header
-        ESP_LOGW(TAG, "esp_new_jpeg Decode OK (%"PRIu32" bytes -> %dx%d), Time: %lld us",
+        ESP_LOGI(TAG, "esp_new_jpeg Decode OK (%"PRIu32" bytes -> %dx%d), Time: %lld us",
                  data->data_bytes, header_info.width, header_info.height, decode_time);
 
         // Refresh display - invalidate the specific image object
@@ -305,8 +299,8 @@ static void avi_play_end_callback(void *arg) {
     }
 }
 
-static void start_video_playback(void) {
-    ESP_LOGI(TAG, "Attempting video playback from PSRAM buffer");
+static void start_video_playback(const char *filename) {
+    ESP_LOGI(TAG, "Attempting video playback: %s", filename);
     esp_err_t ret;
     video_playback_ended = false; // Reset flag
 
@@ -450,10 +444,10 @@ static void start_video_playback(void) {
     ESP_LOGI(TAG, "AVI player initialized.");
 
     // --- Start Playback ---
-    ESP_LOGI(TAG, "Calling avi_player_play_from_memory");
-    ret = avi_player_play_from_memory(avi_psram_buffer, avi_psram_size);
+    ESP_LOGI(TAG, "Calling avi_player_play_from_file with: %s", filename);
+    ret = avi_player_play_from_file(filename);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start AVI playback from memory: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "Failed to start AVI playback: %s", esp_err_to_name(ret));
         // Player init succeeded but play failed, need to deinit player
         avi_player_deinit();
         // Clean up LVGL object and buffer
@@ -486,7 +480,7 @@ static void start_video_playback(void) {
 void app_main(void)
 {
     ESP_LOGI(TAG, "Starting app_main");
-
+    
     // Initialize common SPI bus
     spi_bus_config_t buscfg={
         .sclk_io_num = LCD_PIN_NUM_SCLK,    
@@ -513,11 +507,6 @@ void app_main(void)
             ESP_LOGI(TAG, "Mount point verified successfully via stat(). SD OK.");
             sd_card_ok = true;
 
-            // --- Optional: Run sdmmc perf test if init ok --- 
-             ESP_LOGI(TAG, "Running SDSPI (sdmmc layer) performance test...");
-             test_sdspi_read_performance(card); // Pass the initialized card pointer
-             ESP_LOGI(TAG, "SDSPI (sdmmc layer) performance test complete.");
-            
         } else {
             ESP_LOGE(TAG, "stat(%s) failed after mount! VFS inaccessible.", MOUNT_POINT);
         }
@@ -530,33 +519,31 @@ void app_main(void)
          // No halt here, let it continue to see if LCD init works separately - Actually let's halt if SD fails
          while(1) { vTaskDelay(portMAX_DELAY); } // Halt if SD card is not OK
     }
-    // */
-    // *** <<< END Restore >>> ***
 
-    // *** <<< Keep Raw SPI Test commented out >>> ***
-    /*
-    ESP_LOGI(TAG, "Starting raw SPI test for clock verification...");
-    test_raw_spi_read(LCD_SPI_HOST); // Call the raw test function
-    ESP_LOGI(TAG, "Raw SPI test finished. Halting.");
-    while(1) { vTaskDelay(portMAX_DELAY); } // Halt after test
-    */
-    // *** <<< END Keep Commented >>> ***
-
-
-    // *** <<< TEMPORARY: Disable LCD/LVGL Initialization >>> ***
-    /*
     // *** Initialize LCD Panel IO and Driver (using the SAME shared bus) ***
-    ESP_LOGI(TAG, "Install LCD panel IO (using SPI%d)", LCD_SPI_HOST + 1); // +1 for log
+    ESP_LOGI(TAG, "Install LCD panel IO (using SPI%d)", LCD_SPI_HOST);
     esp_lcd_panel_io_handle_t io_handle = NULL;
     const esp_lcd_panel_io_spi_config_t io_config = {
-// ... (LCD IO config) ...
+        .cs_gpio_num = LCD_PIN_NUM_CS,
+        .dc_gpio_num = LCD_PIN_NUM_DC,
+        .spi_mode = 0,
+        .pclk_hz = LCD_PIXEL_CLOCK_HZ,
+        .trans_queue_depth = 10,
+        .on_color_trans_done = NULL,
+        .user_ctx = NULL,
+        .lcd_cmd_bits = LCD_CMD_BITS,
+        .lcd_param_bits = LCD_PARAM_BITS,
+        // Add missing flags member, initialize all to 0
+        .flags = {0} 
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_SPI_HOST, &io_config, &io_handle));
 
     ESP_LOGI(TAG, "Install GC9A01 panel driver");
     esp_lcd_panel_handle_t panel_handle = NULL; // Make local again
     const esp_lcd_panel_dev_config_t panel_config = {
-// ... (LCD Panel config) ...
+       .reset_gpio_num = LCD_PIN_NUM_RST,
+       .rgb_endian = LCD_RGB_ENDIAN_BGR,
+       .bits_per_pixel = 16,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_gc9a01(io_handle, &panel_config, &panel_handle));
 
@@ -581,11 +568,23 @@ void app_main(void)
     // *** Register display driver using esp_lvgl_port ***
     ESP_LOGI(TAG, "Register display driver to LVGL port");
     const lvgl_port_display_cfg_t disp_cfg = {
-// ... (LVGL display config) ...
+        .io_handle = io_handle,
+        .panel_handle = panel_handle,
+        .buffer_size = LCD_H_RES * 40 * sizeof(lv_color_t), // Example buffer size
+        .double_buffer = true,
+        .hres = LCD_H_RES,
+        .vres = LCD_V_RES,
+        .monochrome = false,
+        .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = true },
+        .flags = { 
+            .buff_dma = true, 
+            .swap_bytes = true 
+        }
     };
     disp_handle = lvgl_port_add_disp(&disp_cfg); // Let the port handle driver registration
     if (disp_handle == NULL) {
         ESP_LOGE(TAG, "Failed to add LVGL display using esp_lvgl_port!");
+        // Handle error
         return; // Or halt
     }
 
@@ -594,17 +593,46 @@ void app_main(void)
     lvgl_port_lock(0);
     lv_obj_t * scr = lv_disp_get_scr_act(disp_handle); 
     if (scr) {
-// ... (LVGL label creation) ...
+        lv_obj_set_style_bg_color(scr, lv_color_make(0, 0, 64), 0); 
+        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+        lv_obj_t * label = lv_label_create(scr);
+        if (sd_card_ok) {
+            lv_label_set_text(label, "Screen OK\nSD Card OK (DMA)"); // Update text
+        } else {
+            lv_label_set_text(label, "Screen OK\nSD Card FAILED (DMA)"); // Update text
+            lv_obj_set_style_text_color(label, lv_color_make(255, 100, 100), 0);
+        }
+        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+        ESP_LOGI(TAG, "Test label created on screen (SD Status: %s)", sd_card_ok ? "OK" : "FAILED");
+    } else {
+        ESP_LOGE(TAG, "Failed to get active screen for test label!");
     }
     lvgl_port_unlock();
-    */
-    // *** <<< END TEMPORARY DISABLE >>> ***
+    
+    // *** Video Playback Start - NOW ACTIVE ***
+    if (sd_card_ok) { // Only attempt playback if SD card is OK
+        char full_avi_path[sizeof(MOUNT_POINT) + 1 + sizeof(AVI_FILE_PATH)];
+        sprintf(full_avi_path, "%s/%s", MOUNT_POINT, AVI_FILE_PATH);
+        ESP_LOGI(TAG, "Attempting to start video playback");
+        start_video_playback(full_avi_path); 
+    } else {
+        ESP_LOGE(TAG, "Skipping video playback start because SD card failed.");
+    }
 
+    // --- ADDED Deinitialization ---
+    // Deinitialize esp_new_jpeg decoder if it was initialized
+    // MOVED TO avi_play_end_callback and error paths
+    // if (decoder_handle) {
+    //     jpeg_dec_close(decoder_handle); // Use correct function name
+    //     decoder_handle = NULL;
+    //     ESP_LOGI(TAG, "esp_new_jpeg decoder deinitialized.");
+    // }
+    // --- END ADDED Deinitialization ---
 
-    ESP_LOGI(TAG, "Initialization complete (LCD disabled). SD Status: %s. Halting.", sd_card_ok ? "OK" : "FAILED");
+    ESP_LOGI(TAG, "Starting main loop");
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000)); 
+        // lv_timer_handler(); // Now handled by lvgl_handler_task
+        vTaskDelay(pdMS_TO_TICKS(1000)); // Main task can sleep longer
     }
 }
-
-// --- Raw SPI Read Test code moved to sd_perf_test.c ---
