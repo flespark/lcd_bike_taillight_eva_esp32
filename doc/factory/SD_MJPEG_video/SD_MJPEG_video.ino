@@ -1,4 +1,4 @@
-#define MJPEG_FILENAME "/240_25fps.mjpeg"
+#define MJPEG_FILENAME "/move_car.mjpeg"
 #define MJPEG_BUFFER_SIZE (240 * 240 * 2 / 4)
 #include <WiFi.h>
 #include <FS.h>

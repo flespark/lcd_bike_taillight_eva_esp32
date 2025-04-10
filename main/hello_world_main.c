@@ -72,8 +72,8 @@
 #define DIR_LISTING_TASK_PRIORITY 3
 
 // AVI player buffer size
-#define AVI_FILE_PATH "240_25fps.avi"
-#define AVI_PLAYER_BUFFER_SIZE (8 * 1024) // Increased buffer size for larger MJPEG frames
+#define AVI_FILE_PATH "move_car.avi"
+#define AVI_PLAYER_BUFFER_SIZE (16 * 1024) // Increased buffer size for larger MJPEG frames
 
 // JPEG Decode Settings
 #define JPEG_DECODE_BUFFER_SIZE (LCD_H_RES * LCD_V_RES * sizeof(lv_color_t)) // Buffer for one full decoded frame (RGB565)
