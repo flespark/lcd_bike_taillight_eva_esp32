@@ -1,0 +1,10 @@
+---
+description: 
+globs: 
+alwaysApply: true
+---
+Here include a summary of changelog, explained the features we have implemented and how we implemented them, as well as our attempts to optimize performance and fix bugs. Keep the summary in mind for avoiding repeated or error changes.
+1. successfully driving GC9A01 screen, config LVGL and display test font in screen
+2. successfully driving SD card and w/r test ok, but scronn not work normal again because shared SPI bus competetion. We have to introducte mutex access in SPI bus, and slove the question.
+3. successfully docoding and play avi file in SD card, but playback was very choppy. Have replaced esp_jpeg with esp_new_jpeg lib that partially alleviated the lag issue but still terriable
+4.  We have to dig into lowlevel driver for solving the playback lag question. I found it is matter of SD card data read speed. We made some changes to optimize the read speed of the SD card, but none of them helped

@@ -1,0 +1,10 @@
+---
+description: 
+globs: 
+alwaysApply: true
+---
+
+Follow hardware relative config is correct and verified, should always be obeyed:
+- LVGL config RGB565 color format
+- LVGL config should enable Y mirror and swap bytes
+- screen and SD card share one SPI bus, so must suspend screen refresh surrounding code introduce SD card communication. current is suspend by `lvgl_port_lock` and `lvgl_port_unlock`
