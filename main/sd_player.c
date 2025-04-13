@@ -192,7 +192,7 @@ static void video_write_callback(frame_data_t *data, void *arg) {
              // (Size shouldn't change, but dimensions might if JPEG size != screen size)
              img_dsc.header.w = header_info.width; // Use actual decoded width - UPDATED
              img_dsc.header.h = header_info.height; // Use actual decoded height - UPDATED
-             img_dsc.data_size = header_info.width * header_info.height * sizeof(lv_color_t); // Update data size - ADDED
+             img_dsc.data_size = JPEG_DECODE_BUFFER_SIZE; // Update data size - ADDED
              img_dsc.data = decode_buffer;
              lv_img_set_src(img_obj, &img_dsc); // Re-set source in case dimensions changed
              lv_obj_invalidate(img_obj);
@@ -325,7 +325,6 @@ void start_video_playback(lv_disp_t *disp_handle, const char *filename) {
     jpeg_dec_config_t dec_cfg = DEFAULT_JPEG_DEC_CONFIG();
     dec_cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
     dec_cfg.rotate = JPEG_ROTATE_0D;
-    // dec_cfg.optimize = JPEG_OPTIMIZE_SPEED;
 
     ret = jpeg_dec_open(&dec_cfg, &decoder_handle);
     if (ret != ESP_OK || decoder_handle == NULL) {
