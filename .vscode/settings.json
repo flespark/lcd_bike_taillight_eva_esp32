@@ -1,5 +1,15 @@
 {
     "idf.pythonInstallPath": "/usr/bin/python3",
     "idf.flashType": "UART",
-    "idf.port": "/dev/tty.wchusbserial58CD0003591"
+    "idf.port": "/dev/tty.wchusbserial58CD0003591",
+    "idf.flashBaudRate": "460800",
+	"terminal.integrated.scrollback": 10000,
+	"terminal.integrated.profiles.osx": {
+		"ESP-IDF": {
+			"path": "zsh",
+			"args": ["-c", "source $HOME/esp/esp-idf/export.sh; exec zsh"],
+			"icon": "robot"
+		}
+	},
+	"terminal.integrated.defaultProfile.osx": "ESP-IDF"
 }
