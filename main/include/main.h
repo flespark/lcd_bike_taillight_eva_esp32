@@ -23,7 +23,7 @@
 // LVGL Draw Buffer Size
 #define LVGL_COLOR_FORMAT LV_COLOR_FORMAT_RGB565
 #define LVGL_COLOR_SIZE LV_COLOR_FORMAT_GET_SIZE(LVGL_COLOR_FORMAT)
-#define LVGL_DRAW_BUF_SIZE (LCD_H_RES * 40 * LVGL_COLOR_SIZE) // Buffer size in pixels (e.g., 40 lines)
+#define LVGL_DRAW_BUF_SIZE (LCD_H_RES * 40 * LVGL_COLOR_SIZE) // Buffer size in pixels (e.g., 40 lines), limited by IRAM size
 
 // SD Card Configuration
 #define MOUNT_POINT "/sdcard"

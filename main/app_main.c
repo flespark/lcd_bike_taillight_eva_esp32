@@ -15,6 +15,7 @@
 // #include "esp_heap_caps.h"
 
 #include "main.h"
+#include "others/sysmon/lv_sysmon.h"
 #include "sd_player.h"
 #include "user_interface.h"
 #include "file_server.h"
@@ -202,6 +203,13 @@ void app_main(void)
     } else {
         ESP_LOGE(TAG, "Failed to get active screen for test label!");
     }
+    
+    // Create FPS label
+    // ESP_LOGI(TAG, "Initializing system monitor...");
+    // lv_sysmon_show_performance(disp_handle);  // Create the monitor first
+    
+    ESP_LOGI(TAG, "System monitor initialized with display handle: %p", (void*)disp_handle);
+
     lvgl_port_unlock();
     
     vTaskDelay(pdMS_TO_TICKS(1000));
