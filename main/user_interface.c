@@ -64,11 +64,7 @@ esp_err_t lcd_init(void)
         ESP_LOGE(TAG, "Failed to initialize GC9A01 panel driver");
         return err;
     }
-    // err = esp_lcd_panel_invert_color(panel_handle, true);
-    // if (err != ESP_OK) {
-    //     ESP_LOGE(TAG, "Failed to invert color of GC9A01 panel driver");
-    //     return err;
-    // }
+
     err = esp_lcd_panel_disp_on_off(panel_handle, true);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to turn on GC9A01 panel driver");

@@ -82,7 +82,7 @@ static uint32_t read_frame(avi_data_t *avi, uint8_t *buffer, uint32_t length, ui
 
     if (avi->mode == PLAY_MEMORY) {
         if (sizeof(AVI_CHUNK_HEAD) > (avi->memory.size - avi->memory.read_offset)) {
-            ESP_LOGE(TAG, "not enough data for chunk head");
+            ESP_LOGE(TAG, "read_frame (memory): not enough data for chunk head");
             return 0;
         }
         memcpy(&head, avi->memory.data + avi->memory.read_offset, sizeof(AVI_CHUNK_HEAD));
@@ -90,17 +90,16 @@ static uint32_t read_frame(avi_data_t *avi, uint8_t *buffer, uint32_t length, ui
     } else if (avi->mode == PLAY_FILE) {
         // Protect file access with LVGL lock/unlock
         lvgl_port_lock(portMAX_DELAY);
-        ESP_LOGD(TAG, "LVGL port locked for reading frame header and data");
+        ESP_LOGD(TAG, "read_frame (file): LVGL port locked for reading frame header and data");
 
         // Read header first
         size_t head_bytes_read = fread(&head, 1, sizeof(AVI_CHUNK_HEAD), avi->file.avi_file);
         if (head_bytes_read != sizeof(AVI_CHUNK_HEAD)) {
-            ESP_LOGE(TAG, "fread failed to read chunk head (expected %zu, got %zu)", sizeof(AVI_CHUNK_HEAD), head_bytes_read);
+            ESP_LOGE(TAG, "read_frame (file): fread failed to read chunk head (expected %zu, got %zu)", sizeof(AVI_CHUNK_HEAD), head_bytes_read);
             lvgl_port_unlock(); // Unlock on error
-            ESP_LOGD(TAG, "LVGL port unlocked after head read error");
+            ESP_LOGD(TAG, "read_frame (file): LVGL port unlocked after head read error");
             return 0; // Indicate error
         }
-        // ESP_LOGD(TAG, "LVGL port unlocked after fread chunk head"); // Removed unlock here
     }
 
     if (head.FourCC) {
@@ -113,35 +112,38 @@ static uint32_t read_frame(avi_data_t *avi, uint8_t *buffer, uint32_t length, ui
     }
 
     if (avi->mode == PLAY_MEMORY) {
-        if (head.size > (avi->memory.size - avi->memory.read_offset) || length < head.size) {
-            ESP_LOGE(TAG, "frame size %"PRIu32" exceeds available data", head.size);
+        if (head.size > (avi->memory.size - avi->memory.read_offset)) {
+            ESP_LOGE(TAG, "read_frame (memory): frame data size %"PRIu32" exceeds available memory data %"PRIu32"", head.size, (avi->memory.size - avi->memory.read_offset));
             return 0;
         }
+        if (length < head.size) { // This check is also important for memory mode
+             ESP_LOGE(TAG, "read_frame (memory): Padded frame size %"PRIu32" exceeds target buffer capacity %"PRIu32"", head.size, length);
+             return 0;
+        }
+        ESP_LOGD(TAG, "read_frame (memory): Copying frame data (size: %"PRIu32")", head.size);
         memcpy(buffer, avi->memory.data + avi->memory.read_offset, head.size);
         avi->memory.read_offset += head.size;
     } else if (avi->mode == PLAY_FILE) {
         if (length < head.size) {
-            ESP_LOGE(TAG, "frame size %"PRIu32" exceeds available buffer %"PRIu32"", head.size, length);
+            ESP_LOGE(TAG, "read_frame (file): Padded frame size %"PRIu32" exceeds available buffer capacity %"PRIu32"", head.size, length);
             lvgl_port_unlock(); // Unlock on error
-            ESP_LOGD(TAG, "LVGL port unlocked after buffer size error");
+            ESP_LOGD(TAG, "read_frame (file): LVGL port unlocked after buffer size error");
             return 0;
         }
-        // Protect file access with LVGL lock/unlock - lock already acquired
-        // lvgl_port_lock(portMAX_DELAY); // Removed lock here
-        // ESP_LOGD(TAG, "LVGL port locked for fread frame data (size: %"PRIu32")", head.size); // Adjusted log
-        ESP_LOGD(TAG, "Reading frame data (size: %"PRIu32")", head.size);
+        ESP_LOGD(TAG, "read_frame (file): Reading frame data (size: %"PRIu32") into buffer of capacity %"PRIu32"", head.size, length);
 
         size_t bytes_read = fread(buffer, 1, head.size, avi->file.avi_file);
         // Unlock after reading data (or on error below)
         if (bytes_read != head.size) {
-            ESP_LOGE(TAG, "fread failed to read full frame (expected %"PRIu32", got %zu)", head.size, bytes_read);
+            ESP_LOGE(TAG, "read_frame (file): fread failed to read full frame (expected %"PRIu32", got %zu)", head.size, bytes_read);
+            // Data in buffer might be incomplete/invalid, but no overflow occurred based on head.size
             lvgl_port_unlock(); // Unlock on error
-            ESP_LOGD(TAG, "LVGL port unlocked after frame read error");
+            ESP_LOGD(TAG, "read_frame (file): LVGL port unlocked after frame read error");
             return 0; // Indicate error
         }
         // Unlock here after successful reads
         lvgl_port_unlock();
-        ESP_LOGD(TAG, "LVGL port unlocked after successful frame read");
+        ESP_LOGD(TAG, "read_frame (file): LVGL port unlocked after successful frame read");
     }
 
     return head.size;
@@ -293,23 +295,6 @@ static void avi_player_task(void *args)
     while (!exit) {
         // Wait for any relevant event bit
         uxBits = xEventGroupWaitBits(s_avi->event_group, EVENT_ALL, pdTRUE, pdFALSE, portMAX_DELAY); // Clear bits on exit
-
-        // No need to stop/resume LVGL here anymore, handled around specific I/O calls
-        // // Stop LVGL port if an event requires SPI access and it's not already stopped
-        // // Check specifically for events that lead to avi_player() call which reads the file
-        // if ((uxBits & (EVENT_START_PLAY | EVENT_FPS_TIME_UP)) && !lvgl_stopped) {
-        //     lvgl_port_stop();
-        //     lvgl_stopped = true;
-        //     ESP_LOGD(TAG, "LVGL port stopped for player operation.");
-        // } else if ((uxBits & EVENT_STOP_PLAY) && !lvgl_stopped) {
-        //      // Stop might also require stopping LVGL if it wasn't already stopped by FPS_TIME_UP
-        //      // Although the stop itself might not use SPI, the cleanup might, and it's safer
-        //     lvgl_port_stop();
-        //     lvgl_stopped = true;
-        //     ESP_LOGD(TAG, "LVGL port stopped for player stop.");
-        // }
-
-
         if (uxBits & EVENT_STOP_PLAY) {
             // xEventGroupClearBits(s_avi->event_group, EVENT_STOP_PLAY); // Already cleared by wait bits
             ESP_LOGD(TAG, "Processing EVENT_STOP_PLAY");
@@ -318,126 +303,33 @@ static void avi_player_task(void *args)
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "AVI player call failed during stop processing");
             }
-            // Playback stopped or ended, ensure LVGL is resumed (should be handled by fclose/etc)
-            // if (lvgl_stopped) {
-            //     lvgl_port_resume();
-            //     lvgl_stopped = false;
-            //     ESP_LOGD(TAG, "LVGL port resumed after stop.");
-            // }
         }
 
         if (uxBits & EVENT_START_PLAY) {
-            // xEventGroupClearBits(s_avi->event_group, EVENT_START_PLAY); // Already cleared by wait bits
             ESP_LOGD(TAG, "Processing EVENT_START_PLAY");
             s_avi->avi_data.state = AVI_PARSER_HEADER;
             esp_err_t ret = avi_player();
             if (ret != ESP_OK) {
                 ESP_LOGE(TAG, "AVI player call failed during start processing");
-                // Start failed, ensure file is closed if open, and state is reset
-                 if (s_avi->avi_data.mode == PLAY_FILE && s_avi->avi_data.file.avi_file != NULL) {
-                      // Protect file access with LVGL lock/unlock
-                      lvgl_port_lock(portMAX_DELAY);
-                      ESP_LOGD(TAG, "LVGL port locked for fclose on start failure");
-                      fclose(s_avi->avi_data.file.avi_file);
-                      s_avi->avi_data.file.avi_file = NULL;
-                      lvgl_port_unlock();
-                      ESP_LOGD(TAG, "LVGL port unlocked after fclose on start failure");
-                 }
-                // Ensure LVGL is resumed (should be handled by fclose or initial state)
-                // if (lvgl_stopped) {
-                //     lvgl_port_resume();
-                //     lvgl_stopped = false;
-                //     ESP_LOGD(TAG, "LVGL port resumed after start failure.");
-                // }
-                s_avi->avi_data.state = AVI_PARSER_NONE; // Reset state on failure
             }
-             // If start was OK, LVGL is resumed after fseek/fread by avi_player
         }
 
         if (uxBits & EVENT_FPS_TIME_UP) {
-            // xEventGroupClearBits(s_avi->event_group, EVENT_FPS_TIME_UP); // Already cleared by wait bits
-            ESP_LOGV(TAG, "Processing EVENT_FPS_TIME_UP"); // Verbose log for FPS tick
-
-            // Only proceed if playing
-            if(s_avi->avi_data.state == AVI_PARSER_DATA) {
-                esp_err_t ret = avi_player(); // This calls read_frame which handles stop/resume
-                if (ret != ESP_OK) {
-                     ESP_LOGW(TAG, "AVI player call failed during frame processing");
-                     // Resume LVGL on frame processing error (should be handled by read_frame/fclose)
-                     // if (lvgl_stopped) {
-                     //     lvgl_port_resume();
-                     //     lvgl_stopped = false;
-                     //     ESP_LOGD(TAG, "LVGL port resumed after frame processing error.");
-                     // }
-                     // If file playback failed mid-way, close the file and reset state
-                     if (s_avi->avi_data.mode == PLAY_FILE && s_avi->avi_data.file.avi_file != NULL) {
-                          // Protect file access with LVGL lock/unlock
-                          lvgl_port_lock(portMAX_DELAY);
-                          ESP_LOGD(TAG, "LVGL port locked for fclose on frame error");
-                          fclose(s_avi->avi_data.file.avi_file);
-                          s_avi->avi_data.file.avi_file = NULL;
-                          lvgl_port_unlock();
-                          ESP_LOGD(TAG, "LVGL port unlocked after fclose on frame error");
-                     }
-                     s_avi->avi_data.state = AVI_PARSER_NONE; // Reset state
-                }
-                // Check if avi_player internally set state to END or NONE (e.g., end of file)
-                // If so, LVGL should have been resumed by fclose already
-                // if (s_avi->avi_data.state == AVI_PARSER_NONE || s_avi->avi_data.state == AVI_PARSER_END) {
-                //      if (lvgl_stopped) {
-                //          lvgl_port_resume();
-                //          lvgl_stopped = false;
-                //          ESP_LOGD(TAG, "LVGL port resumed after playback end/stop detected in FPS.");
-                //      }
-                // }
-                 // Otherwise, LVGL is resumed by read_frame
-             } else {
-                 ESP_LOGD(TAG, "Ignoring FPS tick, player not in DATA state (%d)", s_avi->avi_data.state);
-                 // Received FPS timer tick but not in playing state, potentially spurious?
-                 // Or maybe playback finished exactly on a timer tick before state was updated?
-                 // LVGL should already be resumed from previous operations.
-                 // if(lvgl_stopped){
-                 //     lvgl_port_resume();
-                 //     lvgl_stopped = false;
-                 //     ESP_LOGW(TAG, "LVGL port resumed due to FPS tick in non-playing state.");
-                 // }
+            ESP_LOGD(TAG, "Processing EVENT_FPS_TIME_UP"); // Verbose log for FPS tick
+            esp_err_t ret = avi_player(); // This calls read_frame which handles stop/resume
+            if (ret != ESP_OK) {
+                 ESP_LOGW(TAG, "AVI player call failed during frame processing");
              }
         }
 
-        // Check for deinit separately
         if (uxBits & EVENT_DEINIT) {
-             // xEventGroupClearBits(s_avi->event_group, EVENT_DEINIT); // Already cleared by wait bits
-             ESP_LOGI(TAG, "Processing EVENT_DEINIT");
+             ESP_LOGD(TAG, "Processing EVENT_DEINIT");
              exit = true;
-             // Ensure LVGL is resumed (should be handled by file close logic if needed)
-             // if (lvgl_stopped) {
-             //     lvgl_port_resume();
-             //     lvgl_stopped = false;
-             //     ESP_LOGD(TAG, "LVGL port resumed before deinit.");
-             // }
-             // Ensure file is closed if task is exiting while playing
-             if (s_avi->avi_data.mode == PLAY_FILE && s_avi->avi_data.file.avi_file != NULL) {
-                  ESP_LOGW(TAG, "Closing file due to deinit during playback.");
-                   // Protect file access with LVGL lock/unlock
-                  lvgl_port_lock(portMAX_DELAY);
-                  ESP_LOGD(TAG, "LVGL port locked for fclose on deinit");
-                  fclose(s_avi->avi_data.file.avi_file);
-                  s_avi->avi_data.file.avi_file = NULL;
-                  lvgl_port_unlock();
-                  ESP_LOGD(TAG, "LVGL port unlocked after fclose on deinit");
-             }
-             s_avi->avi_data.state = AVI_PARSER_NONE; // Ensure state is reset
              break; // Exit loop immediately
         }
 
-        // // Optional small delay to prevent tight loop if no bits were set but loop didn't block
-        // // This shouldn't happen with portMAX_DELAY but added for safety.
-        // if(uxBits == 0 && !exit) { // Avoid delay if exiting
-        //      vTaskDelay(pdMS_TO_TICKS(5));
-        // }
     }
 
-    ESP_LOGI(TAG, "AVI player task exiting.");
     xEventGroupSetBits(s_avi->event_group, EVENT_DEINIT_DONE);
     vTaskDelete(NULL);
 }
@@ -561,13 +453,10 @@ esp_err_t avi_player_init(avi_player_config_t config)
         s_avi->config.priority = 5;
     }
 
-    // s_avi->avi_data.pbuffer = malloc(s_avi->config.buffer_size); // OLD allocation
-    // Allocate aligned buffer, preferably in internal DMA-capable memory
-    s_avi->avi_data.pbuffer = heap_caps_aligned_alloc(s_avi->config.buffer_size, 16, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    // allocated buffer from PSRAM
+    s_avi->avi_data.pbuffer = heap_caps_malloc(s_avi->config.buffer_size, MALLOC_CAP_SPIRAM);
     if (s_avi->avi_data.pbuffer == NULL) {
-        ESP_LOGW(TAG, "Failed to allocate aligned buffer in Internal DMA RAM, trying default...");
-        // Fallback to default allocation strategy if internal DMA fails
-        s_avi->avi_data.pbuffer = heap_caps_aligned_alloc(s_avi->config.buffer_size, 16, MALLOC_CAP_DEFAULT);
+        ESP_LOGW(TAG, "Failed to allocate aligned buffer in PSRAM");
     }
 
     ESP_RETURN_ON_FALSE(s_avi->avi_data.pbuffer != NULL, ESP_ERR_NO_MEM, TAG, "Cannot alloc aligned memory for player buffer");

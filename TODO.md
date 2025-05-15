@@ -1,2 +1,3 @@
 - [ ] sdkconfig disable heap poisoning
 - [ ] LVGL, JPEG_DECODER, WiFi task bind core optimize 
+- [ ] align lvgl_port_lock timeout

@@ -22,81 +22,8 @@
 
 static const char *TAG = "APP";
 
-// #define MIN_FREE_IRAM (20 * 1024) // Minimum 20KB free IRAM required
-// #define MIN_FREE_PSRAM (50 * 1024) // Minimum 50KB free PSRAM required
-// #define LARGE_ALLOC_THRESHOLD (20 * 1024) // 20KB threshold for large allocations
-// #define MIN_STACK_FREE (1024) // Minimum 1KB free stack required
-
 esp_lcd_panel_io_handle_t io_handle = NULL;
 esp_lcd_panel_handle_t panel_handle = NULL; // Make local again
-
-// // Track last large allocation
-// static struct {
-//     size_t size;
-//     const char *file;
-//     int line;
-//     uint32_t caps;
-// } last_large_alloc = {0};
-
-// // Function to check available memory and stack
-// static bool check_memory_available(void) {
-//     // Check heap
-//     size_t free_iram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-//     size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    
-//     ESP_LOGI(TAG, "Free IRAM: %d bytes, Free PSRAM: %d bytes", free_iram, free_psram);
-    
-//     bool iram_ok = free_iram > MIN_FREE_IRAM;
-//     bool psram_ok = free_psram > MIN_FREE_PSRAM;
-    
-//     if (!iram_ok) {
-//         ESP_LOGW(TAG, "Low IRAM detected! Free: %d bytes", free_iram);
-//     }
-//     if (!psram_ok) {
-//         ESP_LOGW(TAG, "Low PSRAM detected! Free: %d bytes", free_psram);
-//     }
-
-//     // Check stack
-//     UBaseType_t stack_free = uxTaskGetStackHighWaterMark(NULL);
-//     ESP_LOGI(TAG, "Stack free: %d bytes", stack_free * sizeof(StackType_t));
-//     bool stack_ok = stack_free > MIN_STACK_FREE;
-//     if (!stack_ok) {
-//         ESP_LOGW(TAG, "Low stack detected! Free: %d bytes", stack_free * sizeof(StackType_t));
-//     }
-    
-//     return iram_ok && psram_ok && stack_ok;
-// }
-
-// // Memory monitoring task
-// static void memory_monitor_task(void *pvParameters) {
-
-//     while (1) {
-//         if (!check_memory_available()) {
-//             ESP_LOGW(TAG, "Low memory detected!");
-//             if (last_large_alloc.size > 0) {
-//                 const char *mem_type = (last_large_alloc.caps & MALLOC_CAP_SPIRAM) ? "PSRAM" : "IRAM";
-//                 ESP_LOGW(TAG, "Last large allocation: %d bytes in %s at %s:%d", 
-//                         last_large_alloc.size, mem_type, last_large_alloc.file, last_large_alloc.line);
-//             }
-//             // TODO: Add your video playback stop function here
-//             vTaskDelay(pdMS_TO_TICKS(1000));
-//         }
-//         vTaskDelay(pdMS_TO_TICKS(1000));
-//     }
-// }
-
-// // Wrapper for malloc to track large allocations
-// void *tracked_malloc(size_t size, uint32_t caps, const char *file, int line) {
-//     if (size > LARGE_ALLOC_THRESHOLD) {
-//         last_large_alloc.size = size;
-//         last_large_alloc.file = file;
-//         last_large_alloc.line = line;
-//         last_large_alloc.caps = caps;
-//         const char *mem_type = (caps & MALLOC_CAP_SPIRAM) ? "PSRAM" : "IRAM";
-//         ESP_LOGW(TAG, "Large allocation detected: %d bytes in %s at %s:%d", size, mem_type, file, line);
-//     }
-//     return heap_caps_malloc(size, caps);
-// }
 
 static esp_err_t sd_lcd_shared_spi_init(void)
 {
@@ -141,7 +68,7 @@ void app_main(void)
 
     // SD card must before LCD initialized due to shared SPI
     bool sd_card_ok = false;
-    err = sdcard_test(); // Call standard test function
+    err = sdcard_mount_and_test(); // Call standard test function
     if (err == ESP_OK) { // Check if card pointer is valid
         // *** Check VFS accessibility IMMEDIATELY after mount returns OK ***
         struct stat st_check;
@@ -227,6 +154,6 @@ void app_main(void)
     ESP_LOGI(TAG, "Starting main loop");
     while (1) {
         // lv_timer_handler(); // Now handled by esp_lvgl_port
-        vTaskDelay(pdMS_TO_TICKS(10)); // Main task can sleep longer
+        vTaskDelay(pdMS_TO_TICKS(1000)); // Main task can sleep longer
     }
 }

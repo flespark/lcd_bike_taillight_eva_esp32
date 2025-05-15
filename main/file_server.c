@@ -5,8 +5,12 @@
 #include "esp_mac.h"
 #include "esp_vfs.h"
 #include "esp_http_server.h"
+#include "freertos/idf_additions.h"
 #include "nvs_flash.h"
 #include "file_server.h"
+#include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "esp_lvgl_port.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -15,11 +19,17 @@
 #include <fcntl.h>
 #include <errno.h>
 
+#include "sd_player.h"
+#include "main.h"
+
 static const char *TAG = "FILE_SERVER";
 
 #define FILE_PATH_MAX 256
 #define SCRATCH_BUFSIZE 8192
 #define BASE_PATH "/sdcard"
+#define MIN_FREE_HEAP_SIZE (50 * 1024)  // 50KB minimum free heap
+#define MIN_FREE_PSRAM_SIZE (100 * 1024) // 100KB minimum free PSRAM
+#define HTTPD_503_SERVICE_UNAVAILABLE 503
 
 // Structure to hold file upload context
 typedef struct {
@@ -31,6 +41,82 @@ typedef struct {
 // Placeholder for HTTP server handle
 static httpd_handle_t server = NULL;
 
+// Function to check available memory
+static void check_memory_status(void) {
+    size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t total_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    
+    ESP_LOGI(TAG, "Memory Status - Free Heap: %d bytes, Free PSRAM: %d/%d bytes", 
+             free_heap, free_psram, total_psram);
+}
+
+/* Handler to serve the upload page */
+static esp_err_t upload_get_handler(httpd_req_t *req)
+{
+    const char* html = "<!DOCTYPE html>"
+        "<html>"
+        "<head>"
+        "<title>ESP32 File Upload</title>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<style>"
+        "body { font-family: Arial, sans-serif; margin: 20px; }"
+        ".container { max-width: 500px; margin: 0 auto; }"
+        ".upload-form { border: 2px dashed #ccc; padding: 20px; text-align: center; }"
+        ".progress { width: 100%; background-color: #f0f0f0; margin-top: 10px; }"
+        ".progress-bar { width: 0%; height: 20px; background-color: #4CAF50; text-align: center; line-height: 20px; color: white; }"
+        ".status { margin-top: 10px; }"
+        "</style>"
+        "</head>"
+        "<body>"
+        "<div class='container'>"
+        "<h2>ESP32 File Upload</h2>"
+        "<div class='upload-form'>"
+        "<form method='post' enctype='multipart/form-data' id='upload-form'>"
+        "<input type='file' name='file' id='file-input' required>"
+        "<br><br>"
+        "<input type='submit' value='Upload'>"
+        "</form>"
+        "<div class='progress'>"
+        "<div class='progress-bar' id='progress-bar'>0%</div>"
+        "</div>"
+        "<div class='status' id='status'></div>"
+        "</div>"
+        "</div>"
+        "<script>"
+        "document.getElementById('upload-form').onsubmit = function(e) {"
+        "    e.preventDefault();"
+        "    var formData = new FormData(this);"
+        "    var xhr = new XMLHttpRequest();"
+        "    xhr.upload.onprogress = function(e) {"
+        "        if (e.lengthComputable) {"
+        "            var percent = Math.round((e.loaded / e.total) * 100);"
+        "            document.getElementById('progress-bar').style.width = percent + '%';"
+        "            document.getElementById('progress-bar').textContent = percent + '%';"
+        "        }"
+        "    };"
+        "    xhr.onload = function() {"
+        "        if (xhr.status === 200) {"
+        "            document.getElementById('status').textContent = 'Upload complete!';"
+        "        } else {"
+        "            document.getElementById('status').textContent = 'Upload failed: ' + xhr.statusText;"
+        "        }"
+        "    };"
+        "    xhr.onerror = function() {"
+        "        document.getElementById('status').textContent = 'Upload failed!';"
+        "    };"
+        "    xhr.open('POST', '/upload', true);"
+        "    xhr.send(formData);"
+        "};"
+        "</script>"
+        "</body>"
+        "</html>";
+
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_send(req, html, strlen(html));
+    return ESP_OK;
+}
+
 /* Handler to upload a file */
 static esp_err_t upload_post_handler(httpd_req_t *req)
 {
@@ -40,68 +126,285 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     char *buf = (char *)req->user_ctx; // Use scratch buffer from context
     int received;
     esp_err_t ret = ESP_OK;
+    char boundary[128];
+    size_t boundary_len;
+    bool found_boundary = false;
+    bool found_filename = false;
+    char filename[256] = {0};
+
+    // First check memory status before doing anything
+    check_memory_status();
+
+    ESP_LOGI(TAG, "File upload request received. Deinitializing player resources to free heap.");
+    
+    // TaskStatus_t xTaskStatus[15];
+    // UBaseType_t uxArraySize = 15;
+    // uint32_t ulTotalRunTime;
+    // uxArraySize = uxTaskGetSystemState(xTaskStatus, uxArraySize, &ulTotalRunTime);
+    // if (uxArraySize > 0) {
+    //     ESP_LOGI(TAG, "Task stack watermark:");
+    //     for (int i = 0; i < uxArraySize; i++) {
+    //         ESP_LOGI(TAG, "Task %d: %s, Stack free: %d", i, xTaskStatus[i].pcTaskName, xTaskStatus[i].usStackHighWaterMark);
+    //     }
+    // }
+    
+    // IMPORTANT: First step is to stop the player resources to free memory
+    // This must be done BEFORE acquiring LVGL port lock
+    stop_video_playback(disp_handle);
+    
+    // After player resources are stop, we can lock LVGL port for SD card operations
+    // This ensures we have exclusive access to the SPI bus for the file operations
+    if (!lvgl_port_lock(portMAX_DELAY)) {
+        ESP_LOGE(TAG, "Failed to acquire LVGL port lock for SD card operations.");
+        ret = ESP_FAIL;
+        goto err;
+    }
+
+    // Double check memory status after stop player resources
+    check_memory_status();
+
+    // Validate input parameters
+    if (!req || !buf) {
+        ESP_LOGE(TAG, "Invalid request parameters");
+        ret = ESP_FAIL;
+        goto err;   
+    }
+
+    if (!heap_caps_check_integrity(MALLOC_CAP_INTERNAL, true)) {
+        ESP_LOGE(TAG, "Heap integrity check failed");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Heap integrity check failed");
+        ret = ESP_FAIL;
+        goto err;
+    }
+
+    // Get content type
+    char content_type[128] = {0};
+    if (httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to get Content-Type");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing Content-Type");
+        ret = ESP_FAIL;
+        goto err;
+    }
+
+    // Check if it's multipart form data
+    if (strstr(content_type, "multipart/form-data") == NULL) {
+        ESP_LOGE(TAG, "Not multipart/form-data");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content-Type must be multipart/form-data");
+        ret = ESP_FAIL;
+        goto err;
+    }
+
+    // Extract boundary
+    char *boundary_start = strstr(content_type, "boundary=");
+    if (boundary_start == NULL) {
+        ESP_LOGE(TAG, "No boundary found");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No boundary found");
+        ret = ESP_FAIL;
+        goto err;
+    }
+    boundary_start += 9; // Skip "boundary="
+    boundary_len = strlen(boundary_start);
+    if (boundary_len >= sizeof(boundary)) {
+        ESP_LOGE(TAG, "Boundary too long");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Boundary too long");
+        ret = ESP_FAIL;
+        goto err;
+    }
+    strncpy(boundary, boundary_start, sizeof(boundary) - 1);
+    boundary[sizeof(boundary) - 1] = '\0';
+
+    // Read until we find the boundary
+    while (!found_boundary) {
+        received = httpd_req_recv(req, buf, SCRATCH_BUFSIZE - 1); // Leave space for null terminator
+        if (received <= 0) {
+            if (received == HTTPD_SOCK_ERR_TIMEOUT) {
+                continue;
+            }
+            ESP_LOGE(TAG, "Failed to receive data");
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive data");
+            ret = ESP_FAIL;
+            goto err;
+        }
+        buf[received] = '\0';
+        if (strstr(buf, boundary) != NULL) {
+            found_boundary = true;
+        }
+    }
+
+    // Look for filename in headers
+    char *filename_start = strstr(buf, "filename=\"");
+    if (filename_start) {
+        filename_start += 10; // Skip "filename=\""
+        char *filename_end = strchr(filename_start, '\"');
+        if (filename_end) {
+            size_t filename_len = filename_end - filename_start;
+            if (filename_len < sizeof(filename)) {
+                strncpy(filename, filename_start, filename_len);
+                filename[filename_len] = '\0';
+                found_filename = true;
+            }
+        }
+    }
+
+    if (!found_filename) {
+        ESP_LOGE(TAG, "No filename found");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No filename found");
+        ret = ESP_FAIL;
+        goto err;
+    }
+
+    // Validate filename length
+    if (strlen(filename) == 0 || strlen(filename) >= FILE_PATH_MAX - strlen(BASE_PATH) - 1) {
+        ESP_LOGE(TAG, "Invalid filename length");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid filename");
+        ret = ESP_FAIL;
+        goto err;
+    }
 
     // Construct filepath
-    snprintf(filepath, sizeof(filepath), "%s%s", BASE_PATH, req->uri);
+    snprintf(filepath, sizeof(filepath), "%s/%s", BASE_PATH, filename);
     ESP_LOGI(TAG, "Uploading file to: %s", filepath);
 
     // Check if file already exists
     if (stat(filepath, &file_stat) == 0) {
         ESP_LOGE(TAG, "File already exists: %s", filepath);
-        // Option: Delete existing file or return error
-        // For now, return error
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "File already exists");
-        return ESP_FAIL;
+        ret = ESP_FAIL;
+        goto err;
     }
-
+    
     // Open file for writing
     fd = fopen(filepath, "w");
     if (!fd) {
         ESP_LOGE(TAG, "Failed to create file: %s, errno: %d", filepath, errno);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to create file");
-        return ESP_FAIL;
+        if (errno == EMFILE) {
+            ESP_LOGE(TAG, "No free file descriptors available");
+            check_memory_status();
+            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 8 * 1024) {
+                 ESP_LOGE(TAG, "Heap critically low, skipping error response to avoid lwIP crash");
+            } else {
+                httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "Server is busy, please try again later");
+            }
+        } else {
+            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 8 * 1024) {
+                 ESP_LOGE(TAG, "Heap critically low, skipping error response to avoid lwIP crash");
+            } else {
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to create file");
+            }
+        }
+        ret = ESP_FAIL;
+        goto err; // Critical: ensure unlock and reinit happens
     }
 
     ESP_LOGI(TAG, "Receiving file ...");
 
-    // Receive file content
-    int remaining = req->content_len;
+    // Skip headers
+    char *data_start = strstr(buf, "\r\n\r\n");
+    if (data_start) {
+        data_start += 4;
+        size_t data_len = received - (data_start - buf);
+        if (data_len > 0) {
+            if (fwrite(data_start, 1, data_len, fd) != data_len) {
+                fclose(fd);
+                unlink(filepath);
+                ESP_LOGE(TAG, "Failed to write initial data");
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file");
+                ret = ESP_FAIL;
+                goto err;
+            }
+        }
+    }
 
+    // Receive remaining file content
+    int remaining = req->content_len - (data_start - buf);
+    size_t total_received = 0;
+    
     while (remaining > 0) {
-        received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE));
+        // Check memory status periodically
+        if (total_received % (1024 * 1024) == 0) { // Check every 1MB
+            check_memory_status();
+            
+            // Verify we still have enough memory
+            size_t current_free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+            if (current_free_psram < MIN_FREE_PSRAM_SIZE) {
+                if (fd) fclose(fd);
+                unlink(filepath);
+                ESP_LOGE(TAG, "PSRAM exhausted during upload");
+                httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "Server memory low");
+                ret = ESP_FAIL;
+                goto err;
+            }
+        }
+
+        received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE - 1));
         if (received <= 0) {
             if (received == HTTPD_SOCK_ERR_TIMEOUT) {
-                /* Retry receiving if timeout occurred */
                 continue;
             }
-            /* In case of unrecoverable error, close and delete the unfinished file*/
             fclose(fd);
             unlink(filepath);
             ESP_LOGE(TAG, "File reception failed!");
+            check_memory_status(); // Log memory status on failure
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "File reception failed");
-            return ESP_FAIL;
+            ret = ESP_FAIL;
+            goto err;
         }
 
-        // Write buffer content to file
-        if (received && (received != fwrite(buf, 1, received, fd))) {
-            /* Couldn't write everything to file, close and delete the unfinished file*/
-            fclose(fd);
-            unlink(filepath);
-            ESP_LOGE(TAG, "File write failed!");
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file to storage");
-            return ESP_FAIL;
+        // Check for end boundary
+        if (received >= boundary_len + 4) { // +4 for "--\r\n"
+            char *end_boundary = buf + received - boundary_len - 4;
+            if (memcmp(end_boundary, "--", 2) == 0 && 
+                memcmp(end_boundary + 2, boundary, boundary_len) == 0) {
+                // Found end boundary, adjust received length
+                received -= (boundary_len + 4);
+            }
+        }
+
+        if (received > 0) {
+            if (fwrite(buf, 1, received, fd) != received) {
+                fclose(fd);
+                unlink(filepath);
+                ESP_LOGE(TAG, "File write failed!");
+                check_memory_status(); // Log memory status on write failure
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file");
+                ret = ESP_FAIL;
+                goto err;
+            }
+            total_received += received;
         }
 
         remaining -= received;
     }
 
-    // Close file
-    fclose(fd);
-    ESP_LOGI(TAG, "File reception complete");
+    // Close file if successfully written
+    if (fd) {
+        fclose(fd);
+        fd = NULL;
+    }
+    ESP_LOGI(TAG, "File reception complete. Total received: %d bytes", total_received);
+    check_memory_status();
 
     // Respond with success
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 8 * 1024) {
+        ESP_LOGW(TAG, "Heap low, but sending success response.");
+    }
     httpd_resp_sendstr(req, "File uploaded successfully");
-    return ESP_OK;
+    ret = ESP_OK;
+    
+err:
+    // Unlock LVGL port after SD card operations are finished
+    lvgl_port_unlock();
+
+    // Reinitialize player resources if they were deinitialized
+    ESP_LOGI(TAG, "Reinitializing player resources after file upload attempt.");
+    lv_disp_t *disp = lv_disp_get_default();
+    if (disp) {
+        start_video_playback(disp, AVI_FILE_PATH);
+    } else {
+        ESP_LOGE(TAG, "Could not get default display to reinit player resources. Player might not be usable.");
+    }
+
+    return ret;
 }
 
 // Placeholder for WiFi event handler
@@ -195,9 +498,18 @@ esp_err_t start_webserver(void)
         // Set URI handlers
         ESP_LOGI(TAG, "Registering URI handlers");
 
+        // URI handler for serving the upload page
+        httpd_uri_t upload_get = {
+            .uri       = "/upload",
+            .method    = HTTP_GET,
+            .handler   = upload_get_handler,
+            .user_ctx  = NULL
+        };
+        httpd_register_uri_handler(server, &upload_get);
+
         // URI handler for file upload
         httpd_uri_t file_upload = {
-            .uri       = "/upload/*", // Match any path under /upload/
+            .uri       = "/upload",
             .method    = HTTP_POST,
             .handler   = upload_post_handler,
             .user_ctx  = scratch_buf // Pass scratch buffer to handler
