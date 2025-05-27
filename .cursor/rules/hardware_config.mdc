@@ -1,7 +1,7 @@
 ---
-description: 
+description: hardware specific config
 globs: 
-alwaysApply: true
+alwaysApply: false
 ---
 
 Follow hardware relative config is correct and verified, should always be obeyed:
