@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>ESP32 File Upload</title>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta charset="utf-8">
+<style>
+body { font-family: Arial, sans-serif; margin: 20px; background-color: #f5f5f5; }
+.container { max-width: 500px; margin: 0 auto; background-color: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+.upload-form { border: 2px dashed #ccc; padding: 30px; text-align: center; border-radius: 8px; }
+.file-input-wrapper { position: relative; display: inline-block; margin: 20px 0; }
+.file-input { position: absolute; left: -9999px; }
+.file-input-button { 
+    display: inline-block; 
+    padding: 12px 24px; 
+    background-color: #007bff; 
+    color: white; 
+    border: none; 
+    border-radius: 4px; 
+    cursor: pointer; 
+    font-size: 16px;
+    transition: background-color 0.3s;
+}
+.file-input-button:hover { background-color: #0056b3; }
+.file-input-button:active { background-color: #004085; }
+.file-name { margin-top: 10px; font-style: italic; color: #666; min-height: 20px; }
+.upload-button { 
+    padding: 12px 30px; 
+    background-color: #28a745; 
+    color: white; 
+    border: none; 
+    border-radius: 4px; 
+    cursor: pointer; 
+    font-size: 16px; 
+    margin-top: 15px;
+    transition: background-color 0.3s;
+}
+.upload-button:hover { background-color: #218838; }
+.upload-button:disabled { background-color: #6c757d; cursor: not-allowed; }
+.progress { width: 100%; background-color: #f0f0f0; margin-top: 15px; border-radius: 4px; overflow: hidden; }
+.progress-bar { width: 0%; height: 25px; background-color: #4CAF50; text-align: center; line-height: 25px; color: white; transition: width 0.3s ease; font-weight: bold; }
+.status { margin-top: 15px; padding: 10px; border-radius: 4px; }
+.status.success { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
+.status.error { background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
+.status.info { background-color: #d1ecf1; color: #0c5460; border: 1px solid #bee5eb; }
+.network-progress { font-size: 0.9em; color: #666; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class='container'>
+<h2>ESP32 File Upload</h2>
+<div class='upload-form'>
+<form method="post" enctype="multipart/form-data" id="upload-form" action="/upload" autocomplete="off">
+<div class='file-input-wrapper'>
+<input type="file" name="file" id="file-input" class="file-input" accept=".avi,.mp4,.mov,.mkv" required autocomplete="off">
+<button type="button" class="file-input-button" onclick="document.getElementById('file-input').click()">
+📁 Choose Video File
+</button>
+</div>
+<div class='file-name' id='file-name'>No file selected</div>
+<button type="submit" class="upload-button" id="upload-button" disabled>🚀 Upload File</button>
+</form>
+<div class='progress'>
+<div class='progress-bar' id='progress-bar'>0%</div>
+</div>
+<div class='network-progress' id='network-progress'></div>
+<div class='status' id='status'>Ready for upload</div>
+</div>
+</div>
+<script>
+var eventSource = null;
+var isUploading = false;
+
+// Reset form on page load to prevent auto-submission
+window.onload = function() {
+    // Clear any stored form data first
+    if (window.sessionStorage) {
+        window.sessionStorage.clear();
+    }
+    if (window.localStorage) {
+        window.localStorage.removeItem('upload_state');
+    }
+    
+    // Reset the form
+    document.getElementById('upload-form').reset();
+    
+    // Force clear file input
+    var fileInput = document.getElementById('file-input');
+    fileInput.value = '';
+    fileInput.type = 'file';
+    
+    // Reset UI elements
+    document.getElementById('file-name').textContent = 'No file selected';
+    document.getElementById('upload-button').disabled = true;
+    document.getElementById('upload-button').textContent = '🚀 Upload File';
+    document.getElementById('progress-bar').style.width = '0%';
+    document.getElementById('progress-bar').textContent = '0%';
+    document.getElementById('network-progress').textContent = '';
+    document.getElementById('status').textContent = 'Ready for upload';
+    document.getElementById('status').className = 'status';
+    
+    // Ensure upload is not in progress
+    isUploading = false;
+    
+    // Close any existing SSE connections
+    if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+    }
+};
+
+// Prevent form resubmission on page refresh
+if (window.history.replaceState) {
+    window.history.replaceState(null, null, window.location.href);
+}
+
+// Prevent accidental form submission
+document.getElementById('upload-form').addEventListener('submit', function(e) {
+    if (!isUploading) {
+        return true;
+    } else {
+        e.preventDefault();
+        return false;
+    }
+});
+
+// Handle file selection
+document.getElementById('file-input').addEventListener('change', function(e) {
+    var fileNameDiv = document.getElementById('file-name');
+    var uploadButton = document.getElementById('upload-button');
+    var status = document.getElementById('status');
+    
+    if (e.target.files.length > 0) {
+        var file = e.target.files[0];
+        fileNameDiv.textContent = '📄 ' + file.name + ' (' + formatFileSize(file.size) + ')';
+        uploadButton.disabled = false;
+        status.textContent = 'File selected. Ready to upload.';
+        status.className = 'status info';
+    } else {
+        fileNameDiv.textContent = 'No file selected';
+        uploadButton.disabled = true;
+        status.textContent = 'Please select a file.';
+        status.className = 'status';
+    }
+});
+
+// Format file size for display
+function formatFileSize(bytes) {
+    if (bytes === 0) return '0 Bytes';
+    var k = 1024;
+    var sizes = ['Bytes', 'KB', 'MB', 'GB'];
+    var i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+}
+
+// Connect to Server-Sent Events for real-time progress
+function connectSSE() {
+    if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+    }
+    
+    // Only connect SSE when actually uploading
+    if (!isUploading) {
+        return;
+    }
+    
+    eventSource = new EventSource('/progress');
+    
+    eventSource.onmessage = function(event) {
+        try {
+            var data = JSON.parse(event.data);
+            var status = document.getElementById('status');
+            
+            if (data.type === 'progress' && isUploading) {
+                // Update server-side progress (this is the real progress)
+                var serverProgress = parseFloat(data.progress) || 0;
+                document.getElementById('progress-bar').style.width = serverProgress + '%';
+                document.getElementById('progress-bar').textContent = serverProgress.toFixed(1) + '%';
+                status.textContent = data.status || 'Processing...';
+                status.className = 'status info';
+                
+                // If we get 100% progress, upload is complete
+                if (serverProgress >= 100) {
+                    isUploading = false;
+                    uploadButton.disabled = false;
+                    uploadButton.textContent = '🚀 Upload File';
+                    status.textContent = 'Upload complete!';
+                    status.className = 'status success';
+                    networkProgress.textContent = '';
+                    
+                    // Close SSE connection
+                    if (eventSource) {
+                        eventSource.close();
+                        eventSource = null;
+                    }
+                }
+            } else if (data.type === 'idle' && !isUploading) {
+                if (!document.getElementById('file-input').files.length) {
+                    status.textContent = 'Ready for upload';
+                    status.className = 'status';
+                }
+            }
+        } catch (e) {
+            console.log('SSE parse error:', e);
+        }
+    };
+    
+    eventSource.onerror = function(event) {
+        console.log('SSE connection error');
+        if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+        }
+        // Only reconnect if still uploading
+        if (isUploading) {
+            setTimeout(connectSSE, 2000);
+        }
+    };
+}
+
+// Don't start SSE connection immediately
+// connectSSE();
+
+document.getElementById('upload-form').onsubmit = function(e) {
+    e.preventDefault();
+    var fileInput = document.getElementById('file-input');
+    var status = document.getElementById('status');
+    var networkProgress = document.getElementById('network-progress');
+    var uploadButton = document.getElementById('upload-button');
+    
+    if (!fileInput.files.length) {
+        status.textContent = 'Please select a file.';
+        status.className = 'status error';
+        return;
+    }
+    
+    var file = fileInput.files[0];
+    var filename = file.name;
+    var maxFilenameLen = 64;
+    var maxFileSize = 100 * 1024 * 1024; // 100MB
+
+    // Filename checks
+    if (filename.length === 0 || filename.length > maxFilenameLen) {
+        status.textContent = 'Filename must be 1-' + maxFilenameLen + ' characters.';
+        status.className = 'status error';
+        return;
+    }
+    if (filename.indexOf('/') !== -1 || filename.indexOf('..') !== -1) {
+        status.textContent = 'Invalid filename: no slashes or .. allowed.';
+        status.className = 'status error';
+        return;
+    }
+    // File size checks
+    if (file.size === 0) {
+        status.textContent = 'File is empty.';
+        status.className = 'status error';
+        return;
+    }
+    if (file.size > maxFileSize) {
+        status.textContent = 'File too large (max 100MB).';
+        status.className = 'status error';
+        return;
+    }
+
+    // Start upload
+    isUploading = true;
+    uploadButton.disabled = true;
+    uploadButton.textContent = '⏳ Uploading...';
+    status.textContent = 'Starting upload...';
+    status.className = 'status info';
+    networkProgress.textContent = 'Network: 0%';
+    
+    // Reset progress bar
+    document.getElementById('progress-bar').style.width = '0%';
+    document.getElementById('progress-bar').textContent = '0%';
+    
+    // Start SSE connection for progress updates
+    connectSSE();
+    
+    // Create XMLHttpRequest for file upload
+    var xhr = new XMLHttpRequest();
+    
+    // Track network upload progress (different from server processing)
+    xhr.upload.onprogress = function(e) {
+        if (e.lengthComputable) {
+            var percent = Math.round((e.loaded / e.total) * 100);
+            networkProgress.textContent = 'Network upload: ' + percent + '%';
+            
+            // Don't update main progress bar with network progress
+            // The server SSE will update the real progress
+            // Just show a minimal indication while waiting for server
+            if (percent >= 100) {
+                networkProgress.textContent = 'Network upload: Complete. Processing on server...';
+            }
+        }
+    };
+    
+    xhr.onload = function() {
+        console.log('Upload completed with status:', xhr.status);
+        
+        if (xhr.status === 200 || xhr.status === 303) {
+            // Don't immediately mark as complete - wait for server progress
+            networkProgress.textContent = 'Network upload: Complete. Processing on server...';
+            status.textContent = 'Processing file on server...';
+            status.className = 'status info';
+            // Server-side progress will continue via SSE and handle completion
+        } else {
+            console.error('Upload failed with status:', xhr.status, 'Response:', xhr.responseText);
+            isUploading = false;
+            uploadButton.disabled = false;
+            uploadButton.textContent = '🚀 Upload File';
+            let msg = xhr.responseText || xhr.statusText;
+            status.textContent = 'Upload failed: ' + msg;
+            status.className = 'status error';
+            networkProgress.textContent = '';
+            document.getElementById('progress-bar').style.width = '0%';
+            document.getElementById('progress-bar').textContent = '0%';
+            
+            // Close SSE on error
+            if (eventSource) {
+                eventSource.close();
+                eventSource = null;
+            }
+        }
+    };
+    
+    xhr.onerror = function() {
+        console.error('Upload error occurred');
+        isUploading = false;
+        uploadButton.disabled = false;
+        uploadButton.textContent = '🚀 Upload File';
+        status.textContent = 'Upload failed - network error!';
+        status.className = 'status error';
+        networkProgress.textContent = '';
+        document.getElementById('progress-bar').style.width = '0%';
+        document.getElementById('progress-bar').textContent = '0%';
+        
+        // Close SSE on network error
+        if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+        }
+    };
+    
+    xhr.onloadend = function() {
+        // Wait a bit for server processing to complete
+        setTimeout(function() {
+            if (!isUploading) return; // Already handled in onload/onerror
+            isUploading = false;
+            uploadButton.disabled = false;
+            uploadButton.textContent = '🚀 Upload File';
+            networkProgress.textContent = '';
+            
+            // Close SSE connection
+            if (eventSource) {
+                eventSource.close();
+                eventSource = null;
+            }
+        }, 3000);
+    };
+    
+    // Send file directly to /upload/filename endpoint
+    console.log('Starting upload to:', '/upload/' + encodeURIComponent(filename));
+    xhr.open('POST', '/upload/' + encodeURIComponent(filename), true);
+    
+    // Set content type to binary
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    
+    // Send raw file data - the server expects this, not FormData
+    xhr.send(file);
+};
+</script>
+</body>
+</html> 

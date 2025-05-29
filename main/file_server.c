@@ -1,35 +1,39 @@
+#include <sys/param.h>
+
+#include "freertos/idf_additions.h"
+#include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_mac.h"
-#include "esp_vfs.h"
-#include "esp_http_server.h"
-#include "freertos/idf_additions.h"
 #include "nvs_flash.h"
-#include "file_server.h"
 #include "esp_heap_caps.h"
-#include "esp_system.h"
 #include "esp_lvgl_port.h"
+#include "esp_http_server.h"
+// #include "dns_server.h"
 
 #include <stdio.h>
 #include <string.h>
-#include <sys/param.h> // For MIN/MAX
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <errno.h>
+#include <assert.h>
+#include <unistd.h>
+#include <arpa/inet.h>
 
+#include "file_server.h"
 #include "sd_player.h"
 #include "main.h"
 
 static const char *TAG = "FILE_SERVER";
 
 #define FILE_PATH_MAX 256
-#define SCRATCH_BUFSIZE 8192
+#define SCRATCH_BUFSIZE 32768  // Increased from 16KB to 32KB for better performance
 #define BASE_PATH "/sdcard"
 #define MIN_FREE_HEAP_SIZE (50 * 1024)  // 50KB minimum free heap
-#define MIN_FREE_PSRAM_SIZE (100 * 1024) // 100KB minimum free PSRAM
 #define HTTPD_503_SERVICE_UNAVAILABLE 503
+#define SYNC_INTERVAL (2 * 1024 * 1024)  // Sync every 2MB instead of 512KB
 
 // Structure to hold file upload context
 typedef struct {
@@ -38,373 +42,461 @@ typedef struct {
     size_t received_len;
 } file_upload_ctx_t;
 
+// Global upload progress tracking
+typedef struct {
+    bool in_progress;
+    char filename[64];
+    size_t total_size;
+    size_t processed_size;
+    float progress_percent;
+    char status[64];
+} upload_progress_t;
+
+static upload_progress_t g_upload_progress = {0};
+
+// Structure to hold file server context (from ESP-IDF example)
+typedef struct {
+    char base_path[FILE_PATH_MAX];
+    char scratch[SCRATCH_BUFSIZE];
+} file_server_ctx_t;
+
 // Placeholder for HTTP server handle
 static httpd_handle_t server = NULL;
 
-// Function to check available memory
-static void check_memory_status(void) {
-    size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    size_t total_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+// Serve embedded index.html using linker symbols
+extern const uint8_t index_html_start[] asm("_binary_index_html_start");
+extern const uint8_t index_html_end[]   asm("_binary_index_html_end");
+
+// Serve embedded favicon.ico using linker symbols
+extern const uint8_t favicon_ico_start[] asm("_binary_favicon_ico_start");
+extern const uint8_t favicon_ico_end[]   asm("_binary_favicon_ico_end");
+
+// Custom request logging function
+static void log_incoming_request(httpd_req_t *req)
+{
+    ESP_LOGI(TAG, "HTTP Request: %s %s (Content-Length: %d)", 
+             (req->method == HTTP_GET) ? "GET" : 
+             (req->method == HTTP_POST) ? "POST" : "OTHER", 
+             req->uri, req->content_len);
+             
+    // Log some headers
+    size_t buf_len;
+    char *buf;
     
-    ESP_LOGI(TAG, "Memory Status - Free Heap: %d bytes, Free PSRAM: %d/%d bytes", 
-             free_heap, free_psram, total_psram);
+    // Log Content-Type if present
+    buf_len = httpd_req_get_hdr_value_len(req, "Content-Type") + 1;
+    if (buf_len > 1) {
+        buf = malloc(buf_len);
+        if (buf && (httpd_req_get_hdr_value_str(req, "Content-Type", buf, buf_len) == ESP_OK)) {
+            ESP_LOGI(TAG, "Content-Type: %s", buf);
+        }
+        free(buf);
+    }
 }
 
-/* Handler to serve the upload page */
-static esp_err_t upload_get_handler(httpd_req_t *req)
+// Handler to serve the index page
+static esp_err_t index_html_get_handler(httpd_req_t *req)
 {
-    const char* html = "<!DOCTYPE html>"
-        "<html>"
-        "<head>"
-        "<title>ESP32 File Upload</title>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        "<style>"
-        "body { font-family: Arial, sans-serif; margin: 20px; }"
-        ".container { max-width: 500px; margin: 0 auto; }"
-        ".upload-form { border: 2px dashed #ccc; padding: 20px; text-align: center; }"
-        ".progress { width: 100%; background-color: #f0f0f0; margin-top: 10px; }"
-        ".progress-bar { width: 0%; height: 20px; background-color: #4CAF50; text-align: center; line-height: 20px; color: white; }"
-        ".status { margin-top: 10px; }"
-        "</style>"
-        "</head>"
-        "<body>"
-        "<div class='container'>"
-        "<h2>ESP32 File Upload</h2>"
-        "<div class='upload-form'>"
-        "<form method='post' enctype='multipart/form-data' id='upload-form'>"
-        "<input type='file' name='file' id='file-input' required>"
-        "<br><br>"
-        "<input type='submit' value='Upload'>"
-        "</form>"
-        "<div class='progress'>"
-        "<div class='progress-bar' id='progress-bar'>0%</div>"
-        "</div>"
-        "<div class='status' id='status'></div>"
-        "</div>"
-        "</div>"
-        "<script>"
-        "document.getElementById('upload-form').onsubmit = function(e) {"
-        "    e.preventDefault();"
-        "    var formData = new FormData(this);"
-        "    var xhr = new XMLHttpRequest();"
-        "    xhr.upload.onprogress = function(e) {"
-        "        if (e.lengthComputable) {"
-        "            var percent = Math.round((e.loaded / e.total) * 100);"
-        "            document.getElementById('progress-bar').style.width = percent + '%';"
-        "            document.getElementById('progress-bar').textContent = percent + '%';"
-        "        }"
-        "    };"
-        "    xhr.onload = function() {"
-        "        if (xhr.status === 200) {"
-        "            document.getElementById('status').textContent = 'Upload complete!';"
-        "        } else {"
-        "            document.getElementById('status').textContent = 'Upload failed: ' + xhr.statusText;"
-        "        }"
-        "    };"
-        "    xhr.onerror = function() {"
-        "        document.getElementById('status').textContent = 'Upload failed!';"
-        "    };"
-        "    xhr.open('POST', '/upload', true);"
-        "    xhr.send(formData);"
-        "};"
-        "</script>"
-        "</body>"
-        "</html>";
-
+    log_incoming_request(req);
+    ESP_LOGI(TAG, "Serving index.html");
+    const size_t index_html_size = index_html_end - index_html_start;
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_send(req, html, strlen(html));
+    
+    // Prevent caching to avoid form resubmission issues
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+    httpd_resp_set_hdr(req, "Pragma", "no-cache");
+    httpd_resp_set_hdr(req, "Expires", "0");
+    
+    esp_err_t err = httpd_resp_send(req, (const char *)index_html_start, index_html_size);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to send embedded index.html");
+    }
+    return err;
+}
+
+// Handler to serve the favicon.ico
+static esp_err_t favicon_get_handler(httpd_req_t *req)
+{
+    log_incoming_request(req);
+    const size_t favicon_size = favicon_ico_end - favicon_ico_start;
+    httpd_resp_set_type(req, "image/x-icon");
+    esp_err_t err = httpd_resp_send(req, (const char *)favicon_ico_start, favicon_size);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to send embedded favicon.ico");
+    }
+    return err;
+}
+
+// Server-Sent Events handler for upload progress
+static esp_err_t progress_sse_handler(httpd_req_t *req)
+{
+    log_incoming_request(req);
+    ESP_LOGI(TAG, "SSE progress handler called");
+    
+    httpd_resp_set_type(req, "text/event-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    char sse_data[256];
+    
+    // Send initial connection event
+    snprintf(sse_data, sizeof(sse_data), "data: {\"type\":\"connected\"}\n\n");
+    if (httpd_resp_send_chunk(req, sse_data, strlen(sse_data)) != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to send SSE initial connection event");
+        return ESP_FAIL;
+    }
+    
+    ESP_LOGI(TAG, "SSE connection established, starting progress updates");
+
+    // Keep connection alive and send progress updates
+    int update_count = 0;
+    int max_updates = 20; // Reduced from 120 to 20 (10 seconds max)
+    int idle_count = 0;
+    
+    while (update_count < max_updates) {
+        if (g_upload_progress.in_progress) {
+            idle_count = 0; // Reset idle counter
+            snprintf(sse_data, sizeof(sse_data), 
+                "data: {\"type\":\"progress\",\"filename\":\"%s\",\"progress\":%.1f,\"status\":\"%s\"}\n\n",
+                g_upload_progress.filename, 
+                g_upload_progress.progress_percent,
+                g_upload_progress.status);
+                
+            // Log progress updates for debugging
+            if (update_count % 4 == 0) {  // Log every 2 seconds (500ms * 4)
+                ESP_LOGI(TAG, "SSE: Sending progress %.1f%% - %s", 
+                         g_upload_progress.progress_percent, g_upload_progress.status);
+            }
+        } else {
+            idle_count++;
+            // If idle for more than 2 seconds (4 updates), close connection
+            if (idle_count > 4) {
+                ESP_LOGI(TAG, "SSE closing - no upload in progress");
+                break;
+            }
+            snprintf(sse_data, sizeof(sse_data), "data: {\"type\":\"idle\"}\n\n");
+        }
+        
+        if (httpd_resp_send_chunk(req, sse_data, strlen(sse_data)) != ESP_OK) {
+            ESP_LOGW(TAG, "SSE client disconnected after %d updates", update_count);
+            break; // Client disconnected
+        }
+        
+        update_count++;
+        vTaskDelay(500 / portTICK_PERIOD_MS); // Update every 500ms
+    }
+    
+    // Send final chunk to close connection
+    httpd_resp_send_chunk(req, NULL, 0);
+    
+    ESP_LOGI(TAG, "SSE connection closed after %d updates", update_count);
     return ESP_OK;
 }
 
-/* Handler to upload a file */
+// Handler to upload a file
 static esp_err_t upload_post_handler(httpd_req_t *req)
 {
+    log_incoming_request(req);
+    ESP_LOGI(TAG, "=== UPLOAD HANDLER CALLED ===");
+    ESP_LOGI(TAG, "Method: %s, URI: %s, Content-Length: %d", 
+             (req->method == HTTP_POST) ? "POST" : "OTHER", req->uri, req->content_len);
+    
     char filepath[FILE_PATH_MAX];
     FILE *fd = NULL;
     struct stat file_stat;
-    char *buf = (char *)req->user_ctx; // Use scratch buffer from context
+    char *buf = (char *)req->user_ctx;  // Cast properly
     int received;
+    int remaining = req->content_len;
+    size_t total_received = 0;
+    size_t last_progress_log = 0;
+    size_t last_sync = 0;
+    int64_t start_time, current_time;
     esp_err_t ret = ESP_OK;
-    char boundary[128];
-    size_t boundary_len;
-    bool found_boundary = false;
-    bool found_filename = false;
-    char filename[256] = {0};
+    size_t buf_len;
+    char *content_type = NULL;
+    const char *filename;
+    char extracted_filename[64] = {0};
 
-    // First check memory status before doing anything
-    check_memory_status();
+    start_time = esp_timer_get_time();
 
-    ESP_LOGI(TAG, "File upload request received. Deinitializing player resources to free heap.");
+    // Check if buffer is available
+    if (!buf) {
+        ESP_LOGE(TAG, "Upload buffer not available!");
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "Buffer allocation failed", sizeof(g_upload_progress.status) - 1);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Server buffer not available");
+        return ESP_FAIL;
+    }
+
+    // Extract filename from URI - handle both /upload and /upload/filename
+    if (strlen(req->uri) > strlen("/upload/")) {
+        // Case: /upload/filename - extract from URI
+        filename = req->uri + strlen("/upload/");
+        ESP_LOGI(TAG, "Filename from URI: %s", filename);
+    } else {
+        // Case: /upload - generate default filename (multipart form data case)
+        snprintf(extracted_filename, sizeof(extracted_filename), "uploaded_file_%lld.avi", esp_timer_get_time());
+        filename = extracted_filename;
+        ESP_LOGI(TAG, "Using generated filename: %s", filename);
+    }
     
-    // TaskStatus_t xTaskStatus[15];
-    // UBaseType_t uxArraySize = 15;
-    // uint32_t ulTotalRunTime;
-    // uxArraySize = uxTaskGetSystemState(xTaskStatus, uxArraySize, &ulTotalRunTime);
-    // if (uxArraySize > 0) {
-    //     ESP_LOGI(TAG, "Task stack watermark:");
-    //     for (int i = 0; i < uxArraySize; i++) {
-    //         ESP_LOGI(TAG, "Task %d: %s, Stack free: %d", i, xTaskStatus[i].pcTaskName, xTaskStatus[i].usStackHighWaterMark);
-    //     }
-    // }
+    // Initialize progress tracking FIRST
+    g_upload_progress.in_progress = true;
+    strncpy(g_upload_progress.filename, filename, sizeof(g_upload_progress.filename) - 1);
+    g_upload_progress.filename[sizeof(g_upload_progress.filename) - 1] = '\0';
+    g_upload_progress.total_size = req->content_len;
+    g_upload_progress.processed_size = 0;
+    g_upload_progress.progress_percent = 0.0f;
+    strncpy(g_upload_progress.status, "Starting upload...", sizeof(g_upload_progress.status) - 1);
     
-    // IMPORTANT: First step is to stop the player resources to free memory
-    // This must be done BEFORE acquiring LVGL port lock
-    stop_video_playback(disp_handle);
+    ESP_LOGI(TAG, "=== UPLOAD START ===");
+    ESP_LOGI(TAG, "Upload filename: %s", filename);
+    ESP_LOGI(TAG, "Content length: %d bytes (%.2f MB)", remaining, remaining / (1024.0 * 1024.0));
+    ESP_LOGI(TAG, "Buffer size: %d bytes", SCRATCH_BUFSIZE);
     
-    // After player resources are stop, we can lock LVGL port for SD card operations
-    // This ensures we have exclusive access to the SPI bus for the file operations
-    if (!lvgl_port_lock(portMAX_DELAY)) {
-        ESP_LOGE(TAG, "Failed to acquire LVGL port lock for SD card operations.");
-        ret = ESP_FAIL;
-        goto err;
-    }
-
-    // Double check memory status after stop player resources
-    check_memory_status();
-
-    // Validate input parameters
-    if (!req || !buf) {
-        ESP_LOGE(TAG, "Invalid request parameters");
-        ret = ESP_FAIL;
-        goto err;   
-    }
-
-    if (!heap_caps_check_integrity(MALLOC_CAP_INTERNAL, true)) {
-        ESP_LOGE(TAG, "Heap integrity check failed");
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Heap integrity check failed");
-        ret = ESP_FAIL;
-        goto err;
-    }
-
-    // Get content type
-    char content_type[128] = {0};
-    if (httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to get Content-Type");
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing Content-Type");
-        ret = ESP_FAIL;
-        goto err;
-    }
-
-    // Check if it's multipart form data
-    if (strstr(content_type, "multipart/form-data") == NULL) {
-        ESP_LOGE(TAG, "Not multipart/form-data");
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content-Type must be multipart/form-data");
-        ret = ESP_FAIL;
-        goto err;
-    }
-
-    // Extract boundary
-    char *boundary_start = strstr(content_type, "boundary=");
-    if (boundary_start == NULL) {
-        ESP_LOGE(TAG, "No boundary found");
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No boundary found");
-        ret = ESP_FAIL;
-        goto err;
-    }
-    boundary_start += 9; // Skip "boundary="
-    boundary_len = strlen(boundary_start);
-    if (boundary_len >= sizeof(boundary)) {
-        ESP_LOGE(TAG, "Boundary too long");
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Boundary too long");
-        ret = ESP_FAIL;
-        goto err;
-    }
-    strncpy(boundary, boundary_start, sizeof(boundary) - 1);
-    boundary[sizeof(boundary) - 1] = '\0';
-
-    // Read until we find the boundary
-    while (!found_boundary) {
-        received = httpd_req_recv(req, buf, SCRATCH_BUFSIZE - 1); // Leave space for null terminator
-        if (received <= 0) {
-            if (received == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
-            }
-            ESP_LOGE(TAG, "Failed to receive data");
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive data");
-            ret = ESP_FAIL;
-            goto err;
-        }
-        buf[received] = '\0';
-        if (strstr(buf, boundary) != NULL) {
-            found_boundary = true;
-        }
-    }
-
-    // Look for filename in headers
-    char *filename_start = strstr(buf, "filename=\"");
-    if (filename_start) {
-        filename_start += 10; // Skip "filename=\""
-        char *filename_end = strchr(filename_start, '\"');
-        if (filename_end) {
-            size_t filename_len = filename_end - filename_start;
-            if (filename_len < sizeof(filename)) {
-                strncpy(filename, filename_start, filename_len);
-                filename[filename_len] = '\0';
-                found_filename = true;
-            }
-        }
-    }
-
-    if (!found_filename) {
-        ESP_LOGE(TAG, "No filename found");
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No filename found");
-        ret = ESP_FAIL;
-        goto err;
-    }
-
-    // Validate filename length
+    // Validate filename
     if (strlen(filename) == 0 || strlen(filename) >= FILE_PATH_MAX - strlen(BASE_PATH) - 1) {
-        ESP_LOGE(TAG, "Invalid filename length");
+        ESP_LOGE(TAG, "Invalid filename in URI: %s", filename);
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "Invalid filename", sizeof(g_upload_progress.status) - 1);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid filename");
-        ret = ESP_FAIL;
-        goto err;
+        return ESP_FAIL;
     }
+    
+    // Check content type
+    buf_len = httpd_req_get_hdr_value_len(req, "Content-Type") + 1;
+    if (buf_len > 1) {
+        content_type = malloc(buf_len);
+        if (content_type && httpd_req_get_hdr_value_str(req, "Content-Type", content_type, buf_len) == ESP_OK) {
+            ESP_LOGI(TAG, "Upload Content-Type: %s", content_type);
+        }
+    }
+    
+    // Check if it's multipart form data
+    if (content_type && strstr(content_type, "multipart/form-data")) {
+        ESP_LOGW(TAG, "Multipart form data detected - not supported yet, expecting raw file data");
+        // For now, reject multipart uploads
+        free(content_type);
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "Multipart uploads not supported", sizeof(g_upload_progress.status) - 1);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Please use direct file upload, not form data");
+        return ESP_FAIL;
+    }
+    
+    if (content_type) free(content_type);
 
-    // Construct filepath
+    // Check content length
+    if (req->content_len <= 0) {
+        ESP_LOGE(TAG, "Invalid content length: %d", req->content_len);
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "No file data", sizeof(g_upload_progress.status) - 1);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No file data received");
+        return ESP_FAIL;
+    }
+    
     snprintf(filepath, sizeof(filepath), "%s/%s", BASE_PATH, filename);
-    ESP_LOGI(TAG, "Uploading file to: %s", filepath);
 
     // Check if file already exists
     if (stat(filepath, &file_stat) == 0) {
         ESP_LOGE(TAG, "File already exists: %s", filepath);
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "File already exists", sizeof(g_upload_progress.status) - 1);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "File already exists");
-        ret = ESP_FAIL;
-        goto err;
+        return ESP_FAIL;
     }
-    
-    // Open file for writing
-    fd = fopen(filepath, "w");
+
+    // Stop player and lock SD card access
+    ESP_LOGI(TAG, "Stopping video playback and acquiring SD card lock...");
+    strncpy(g_upload_progress.status, "Preparing SD card...", sizeof(g_upload_progress.status) - 1);
+    if (!lvgl_port_lock(portMAX_DELAY)) {
+        ESP_LOGE(TAG, "Failed to acquire LVGL port lock for SD card operations.");
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "SD card lock failed", sizeof(g_upload_progress.status) - 1);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD card lock failed");
+        return ESP_FAIL;
+    }
+
+    // Open file for writing with binary mode
+    ESP_LOGI(TAG, "Creating file: %s", filepath);
+    strncpy(g_upload_progress.status, "Creating file...", sizeof(g_upload_progress.status) - 1);
+    fd = fopen(filepath, "wb");  // Use binary mode for better compatibility
     if (!fd) {
-        ESP_LOGE(TAG, "Failed to create file: %s, errno: %d", filepath, errno);
-        if (errno == EMFILE) {
-            ESP_LOGE(TAG, "No free file descriptors available");
-            check_memory_status();
-            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 8 * 1024) {
-                 ESP_LOGE(TAG, "Heap critically low, skipping error response to avoid lwIP crash");
-            } else {
-                httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "Server is busy, please try again later");
-            }
-        } else {
-            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 8 * 1024) {
-                 ESP_LOGE(TAG, "Heap critically low, skipping error response to avoid lwIP crash");
-            } else {
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to create file");
-            }
-        }
-        ret = ESP_FAIL;
-        goto err; // Critical: ensure unlock and reinit happens
+        ESP_LOGE(TAG, "Failed to create file: %s, errno: %d (%s)", filepath, errno, strerror(errno));
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "File creation failed", sizeof(g_upload_progress.status) - 1);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to create file");
+        lvgl_port_unlock();
+        return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Receiving file ...");
-
-    // Skip headers
-    char *data_start = strstr(buf, "\r\n\r\n");
-    if (data_start) {
-        data_start += 4;
-        size_t data_len = received - (data_start - buf);
-        if (data_len > 0) {
-            if (fwrite(data_start, 1, data_len, fd) != data_len) {
-                fclose(fd);
-                unlink(filepath);
-                ESP_LOGE(TAG, "Failed to write initial data");
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file");
-                ret = ESP_FAIL;
-                goto err;
-            }
-        }
-    }
-
-    // Receive remaining file content
-    int remaining = req->content_len - (data_start - buf);
-    size_t total_received = 0;
+    ESP_LOGI(TAG, "Starting file reception loop...");
+    strncpy(g_upload_progress.status, "Receiving data...", sizeof(g_upload_progress.status) - 1);
     
+    // Force initial progress update
+    g_upload_progress.progress_percent = 0.1f;  // Show some initial progress
+    
+    // Main reception loop with improved error handling
     while (remaining > 0) {
-        // Check memory status periodically
-        if (total_received % (1024 * 1024) == 0) { // Check every 1MB
-            check_memory_status();
-            
-            // Verify we still have enough memory
-            size_t current_free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-            if (current_free_psram < MIN_FREE_PSRAM_SIZE) {
-                if (fd) fclose(fd);
-                unlink(filepath);
-                ESP_LOGE(TAG, "PSRAM exhausted during upload");
-                httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "Server memory low");
-                ret = ESP_FAIL;
-                goto err;
-            }
-        }
-
-        received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE - 1));
+        current_time = esp_timer_get_time();
+        
+        // Receive data
+        received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE));
+        
         if (received <= 0) {
             if (received == HTTPD_SOCK_ERR_TIMEOUT) {
+                ESP_LOGW(TAG, "Socket timeout, retrying... (remaining: %d)", remaining);
+                vTaskDelay(10 / portTICK_PERIOD_MS);  // Small delay before retry
                 continue;
             }
-            fclose(fd);
-            unlink(filepath);
-            ESP_LOGE(TAG, "File reception failed!");
-            check_memory_status(); // Log memory status on failure
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "File reception failed");
+            ESP_LOGE(TAG, "File reception failed! received=%d, remaining=%d, errno=%d", received, remaining, errno);
             ret = ESP_FAIL;
-            goto err;
+            break;
         }
 
-        // Check for end boundary
-        if (received >= boundary_len + 4) { // +4 for "--\r\n"
-            char *end_boundary = buf + received - boundary_len - 4;
-            if (memcmp(end_boundary, "--", 2) == 0 && 
-                memcmp(end_boundary + 2, boundary, boundary_len) == 0) {
-                // Found end boundary, adjust received length
-                received -= (boundary_len + 4);
-            }
+        // Write data to file
+        size_t written = fwrite(buf, 1, received, fd);
+        if (written != received) {
+            ESP_LOGE(TAG, "File write failed! Expected: %d, Written: %zu, errno: %d (%s)", 
+                     received, written, errno, strerror(errno));
+            ret = ESP_FAIL;
+            break;
         }
 
-        if (received > 0) {
-            if (fwrite(buf, 1, received, fd) != received) {
-                fclose(fd);
-                unlink(filepath);
-                ESP_LOGE(TAG, "File write failed!");
-                check_memory_status(); // Log memory status on write failure
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file");
-                ret = ESP_FAIL;
-                goto err;
-            }
-            total_received += received;
-        }
-
+        // Update counters and progress
         remaining -= received;
+        total_received += received;
+        g_upload_progress.processed_size = total_received;
+        g_upload_progress.progress_percent = (float)total_received / req->content_len * 100.0f;
+        
+        // More frequent progress logging for debugging
+        if (total_received - last_progress_log >= (req->content_len / 5) || 
+            total_received - last_progress_log >= (1024 * 1024)) {  // Every 20% or 1MB
+            float progress = (float)total_received / req->content_len * 100.0f;
+            float speed_mbps = (total_received / 1024.0 / 1024.0) / ((current_time - start_time) / 1000000.0);
+            
+            ESP_LOGI(TAG, "Progress: %.1f%% (%zu/%d bytes) | Speed: %.2f MB/s | Remaining: %d", 
+                     progress, total_received, req->content_len, speed_mbps, remaining);
+            
+            last_progress_log = total_received;
+        }
+
+        // Periodic file sync with watchdog feeding
+        if (total_received - last_sync >= SYNC_INTERVAL) {
+            ESP_LOGI(TAG, "Syncing file to SD card...");
+            strncpy(g_upload_progress.status, "Syncing to SD card...", sizeof(g_upload_progress.status) - 1);
+            
+            // Only flush, don't sync every time (let OS handle it)
+            if (fflush(fd) != 0) {
+                ESP_LOGE(TAG, "File flush failed! errno: %d (%s)", errno, strerror(errno));
+            }
+            
+            strncpy(g_upload_progress.status, "Receiving data...", sizeof(g_upload_progress.status) - 1);
+            last_sync = total_received;
+        }
     }
 
-    // Close file if successfully written
-    if (fd) {
-        fclose(fd);
-        fd = NULL;
-    }
-    ESP_LOGI(TAG, "File reception complete. Total received: %d bytes", total_received);
-    check_memory_status();
-
-    // Respond with success
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 8 * 1024) {
-        ESP_LOGW(TAG, "Heap low, but sending success response.");
-    }
-    httpd_resp_sendstr(req, "File uploaded successfully");
-    ret = ESP_OK;
+    // Final file operations with watchdog feeding
+    ESP_LOGI(TAG, "File reception completed. Performing final sync...");
+    strncpy(g_upload_progress.status, "Finalizing file...", sizeof(g_upload_progress.status) - 1);
+    vTaskDelay(10 / portTICK_PERIOD_MS);
     
-err:
-    // Unlock LVGL port after SD card operations are finished
-    lvgl_port_unlock();
+    // Force final flush and sync
+    if (fflush(fd) != 0) {
+        ESP_LOGE(TAG, "Final file flush failed! errno: %d (%s)", errno, strerror(errno));
+        ret = ESP_FAIL;
+    }
+    
+    vTaskDelay(10 / portTICK_PERIOD_MS);
+    
+    if (fsync(fileno(fd)) != 0) {
+        ESP_LOGE(TAG, "Final file sync failed! errno: %d (%s)", errno, strerror(errno));
+        ret = ESP_FAIL;
+    }
+    
+    vTaskDelay(10 / portTICK_PERIOD_MS);
+    fclose(fd);
+    fd = NULL;
 
-    // Reinitialize player resources if they were deinitialized
-    ESP_LOGI(TAG, "Reinitializing player resources after file upload attempt.");
+    // Verify file integrity
+    ESP_LOGI(TAG, "Verifying file integrity...");
+    strncpy(g_upload_progress.status, "Verifying file...", sizeof(g_upload_progress.status) - 1);
+    if (stat(filepath, &file_stat) == 0) {
+        ESP_LOGI(TAG, "File size on disk: %ld bytes, Expected: %d bytes", file_stat.st_size, req->content_len);
+        if (file_stat.st_size != req->content_len) {
+            ESP_LOGE(TAG, "File size mismatch! File may be corrupted.");
+            ret = ESP_FAIL;
+        }
+    } else {
+        ESP_LOGE(TAG, "Failed to stat uploaded file: %s", filepath);
+        ret = ESP_FAIL;
+    }
+
+    // Calculate final statistics
+    int64_t end_time = esp_timer_get_time();
+    float total_time_sec = (end_time - start_time) / 1000000.0f;
+    float avg_speed_mbps = (total_received / 1024.0 / 1024.0) / total_time_sec;
+    
+    ESP_LOGI(TAG, "=== UPLOAD COMPLETE ===");
+    ESP_LOGI(TAG, "Total time: %.2f seconds", total_time_sec);
+    ESP_LOGI(TAG, "Average speed: %.2f MB/s", avg_speed_mbps);
+    ESP_LOGI(TAG, "Total received: %zu bytes", total_received);
+
+    // Cleanup and error handling
+    if (ret != ESP_OK) {
+        if (fd) fclose(fd);
+        unlink(filepath);
+        ESP_LOGE(TAG, "Upload failed, file deleted");
+        g_upload_progress.in_progress = false;
+        strncpy(g_upload_progress.status, "Upload failed", sizeof(g_upload_progress.status) - 1);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "File upload failed");
+        lvgl_port_unlock();
+        return ESP_FAIL;
+    }
+
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "File uploaded successfully: %s", filepath);
+    
+    // Update final progress
+    g_upload_progress.progress_percent = 100.0f;
+    strncpy(g_upload_progress.status, "Upload complete!", sizeof(g_upload_progress.status) - 1);
+    
+    // Send success response
+    httpd_resp_set_status(req, "303 See Other");
+    httpd_resp_set_hdr(req, "Location", "/upload");
+    httpd_resp_sendstr(req, "File uploaded successfully");
+
+    // Restart player
+    ESP_LOGI(TAG, "Restarting video playback...");
     lv_disp_t *disp = lv_disp_get_default();
     if (disp) {
         start_video_playback(disp, AVI_FILE_PATH);
-    } else {
-        ESP_LOGE(TAG, "Could not get default display to reinit player resources. Player might not be usable.");
     }
+    
+    // Reset progress after a delay to show completion
+    vTaskDelay(2000 / portTICK_PERIOD_MS);
+    g_upload_progress.in_progress = false;
+    
+    return ESP_OK;
+}
 
-    return ret;
+// HTTP Error (404) Handler - Redirects all requests to the root page
+esp_err_t http_404_error_handler(httpd_req_t *req, httpd_err_code_t err)
+{
+    ESP_LOGW(TAG, "404 Handler called for: %s %s", 
+             (req->method == HTTP_GET) ? "GET" : 
+             (req->method == HTTP_POST) ? "POST" : "OTHER", 
+             req->uri);
+             
+    // Set status
+    httpd_resp_set_status(req, "302 Temporary Redirect");
+    // Redirect to the "/" root directory
+    httpd_resp_set_hdr(req, "Location", "/");
+    // iOS requires content in the response to detect a captive portal, simply redirecting is not sufficient.
+    httpd_resp_send(req, "Redirect to the captive portal", HTTPD_RESP_USE_STRLEN);
+
+    ESP_LOGI(TAG, "Redirecting to root");
+    return ESP_OK;
 }
 
 // Placeholder for WiFi event handler
@@ -415,10 +507,22 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*) event_data;
         ESP_LOGI(TAG, "station "MACSTR" join, AID=%d",
                  MAC2STR(event->mac), event->aid);
+                 
+        // Stop video playback when a client connects to free up resources
+        ESP_LOGI(TAG, "Stopping video playback - client connected");
+        stop_video_playback(disp_handle);
+        
     } else if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
         wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*) event_data;
         ESP_LOGI(TAG, "station "MACSTR" leave, AID=%d",
                  MAC2STR(event->mac), event->aid);
+                 
+        // Restart video playback when client disconnects
+        ESP_LOGI(TAG, "Restarting video playback - client disconnected");
+        lv_disp_t *disp = lv_disp_get_default();
+        if (disp) {
+            start_video_playback(disp, AVI_FILE_PATH);
+        }
     }
 }
 
@@ -431,6 +535,9 @@ esp_err_t init_wifi_ap(void)
     // Create default event loop
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+    // Initialize NVS flash - required for WiFi
+    ESP_ERROR_CHECK(nvs_flash_init());
+
     // Create default WiFi AP netif
     esp_netif_create_default_wifi_ap();
 
@@ -441,15 +548,14 @@ esp_err_t init_wifi_ap(void)
     // Register WiFi event handlers
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
 
-    // Configure WiFi as AP
+    // Configure WiFi as AP with optimized settings
     wifi_config_t wifi_config = {
         .ap = {
-            .ssid = "ESP32_FileServer", // Default SSID
-            .ssid_len = strlen((const char*)wifi_config.ap.ssid),
-            .password = "", // Empty password for open access
+            .ssid = FILE_SERVER_WIFI_SSID,
+            .ssid_len = strlen(FILE_SERVER_WIFI_SSID),
             .max_connection = 1, // Allow only 1 client
             .authmode = WIFI_AUTH_OPEN, // Open authentication
-            .channel = 1, // Fixed channel to reduce memory usage
+            .channel = 6, // Use channel 6 for better performance
             .beacon_interval = 100, // Default beacon interval
             .pairwise_cipher = WIFI_CIPHER_TYPE_NONE, // No encryption
             .ftm_responder = false, // Disable FTM responder
@@ -460,15 +566,31 @@ esp_err_t init_wifi_ap(void)
         },
     };
 
-    // Set WiFi power save mode to NONE to prevent memory issues
+    // Set WiFi protocol to 802.11n for better speed
+    ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
+    
+    // Set WiFi power save mode to NONE for maximum performance
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    
+    // Set WiFi bandwidth to 40MHz for better throughput
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT40));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "WiFi AP initialized. SSID:%s password:%s",
-             wifi_config.ap.ssid, wifi_config.ap.password);
+    // Set maximum TX power for better signal
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(78)); // 19.5 dBm
+
+    esp_netif_ip_info_t ip_info;
+    esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"), &ip_info);
+
+    char ip_addr[16];
+    inet_ntoa_r(ip_info.ip.addr, ip_addr, 16);
+    ESP_LOGI(TAG, "Set up softAP with IP: %s", ip_addr);
+    
+    ESP_LOGI(TAG, "WiFi AP initialized. SSID:%s password:%s channel:%d",
+             wifi_config.ap.ssid, wifi_config.ap.password, wifi_config.ap.channel);
     return ESP_OK;
 }
 
@@ -477,18 +599,40 @@ esp_err_t start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
-    // Increase stack size for handlers if needed, especially for file operations
-    config.stack_size = 8192; // Increased stack size
-    // Allocate scratch buffer for request processing
-    config.recv_wait_timeout = 10; // seconds
-    config.send_wait_timeout = 10; // seconds
-
+    
+    // Optimize for high-speed file uploads
+    config.task_priority = FILE_SERVER_TASK_PRIORITY;
+    config.stack_size = 8192; // Larger stack for file operations
+    config.recv_wait_timeout = 30; // Longer timeout for large files
+    config.send_wait_timeout = 5; // Shorter send timeout
+    config.max_uri_handlers = 8;
+    config.max_resp_headers = 16;
+    config.backlog_conn = 5; // Allow multiple connections
+    config.lru_purge_enable = true; // Enable LRU to manage connections
+    
+    // Increase server resources for concurrent connections
+    config.server_port = 80;
+    config.ctrl_port = 32768; // Larger control port
+    config.max_open_sockets = 7; // More sockets for concurrent connections
+    
+    // Check available memory before starting server
+    size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    ESP_LOGI(TAG, "Pre-server memory: Heap %zu bytes, PSRAM %zu bytes", free_heap, free_psram);
+    
     // Allocate scratch buffer (user_ctx for handlers)
-    char *scratch_buf = malloc(SCRATCH_BUFSIZE);
+    // Try PSRAM first for better performance
+    char *scratch_buf = heap_caps_malloc(SCRATCH_BUFSIZE, MALLOC_CAP_SPIRAM);
     if (!scratch_buf) {
-        ESP_LOGE(TAG, "Failed to allocate scratch buffer");
+        // Fallback to internal RAM
+        scratch_buf = heap_caps_malloc(SCRATCH_BUFSIZE, MALLOC_CAP_8BIT);
+    }
+    if (!scratch_buf) {
+        ESP_LOGE(TAG, "Failed to allocate scratch buffer of %d bytes", SCRATCH_BUFSIZE);
         return ESP_FAIL;
     }
+    ESP_LOGI(TAG, "Allocated scratch buffer: %d bytes", SCRATCH_BUFSIZE);
+    
     config.global_user_ctx = scratch_buf;
     config.global_user_ctx_free_fn = free; // Auto-free on server stop
 
@@ -498,54 +642,97 @@ esp_err_t start_webserver(void)
         // Set URI handlers
         ESP_LOGI(TAG, "Registering URI handlers");
 
-        // URI handler for serving the upload page
-        httpd_uri_t upload_get = {
-            .uri       = "/upload",
+        // URI handler for favicon.ico (register specific handlers first)
+        httpd_uri_t favicon_get = {
+            .uri       = "/favicon.ico",
             .method    = HTTP_GET,
-            .handler   = upload_get_handler,
+            .handler   = favicon_get_handler,
             .user_ctx  = NULL
         };
-        httpd_register_uri_handler(server, &upload_get);
+        httpd_register_uri_handler(server, &favicon_get);
 
-        // URI handler for file upload
-        httpd_uri_t file_upload = {
+        // URI handler for progress updates (register specific handlers first)
+        httpd_uri_t progress_get = {
+            .uri       = "/progress",
+            .method    = HTTP_GET,
+            .handler   = progress_sse_handler,
+            .user_ctx  = NULL
+        };
+        httpd_register_uri_handler(server, &progress_get);
+
+        // URI handler for basic file upload (no wildcards)
+        httpd_uri_t basic_upload = {
             .uri       = "/upload",
             .method    = HTTP_POST,
             .handler   = upload_post_handler,
-            .user_ctx  = scratch_buf // Pass scratch buffer to handler
+            .user_ctx  = config.global_user_ctx
         };
-        httpd_register_uri_handler(server, &file_upload);
+        ESP_LOGI(TAG, "Registering basic upload handler: URI=%s, Method=POST", basic_upload.uri);
+        esp_err_t basic_upload_result = httpd_register_uri_handler(server, &basic_upload);
+        if (basic_upload_result != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to register basic upload handler: %s", esp_err_to_name(basic_upload_result));
+        } else {
+            ESP_LOGI(TAG, "Basic upload handler registered successfully");
+        }
+
+        // URI handler for file upload with filename in URL
+        httpd_uri_t file_upload = {
+            .uri       = "/upload/*",
+            .method    = HTTP_POST,
+            .handler   = upload_post_handler,
+            .user_ctx  = config.global_user_ctx
+        };
+        ESP_LOGI(TAG, "Registering upload handler: URI=%s, Method=POST", file_upload.uri);
+        esp_err_t upload_reg_result = httpd_register_uri_handler(server, &file_upload);
+        if (upload_reg_result != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to register upload handler: %s", esp_err_to_name(upload_reg_result));
+        } else {
+            ESP_LOGI(TAG, "Upload handler registered successfully");
+        }
+
+        // URI handler for serving the index page at root (register wildcard last)
+        httpd_uri_t index_get = {
+            .uri       = "/",
+            .method    = HTTP_GET,
+            .handler   = index_html_get_handler,
+            .user_ctx  = NULL
+        };
+        httpd_register_uri_handler(server, &index_get);
+        
+        // Register error handler for 404 Not Found
+        httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_404_error_handler);
 
         return ESP_OK;
     }
 
     ESP_LOGI(TAG, "Error starting server!");
-    free(scratch_buf); // Free buffer if server start failed
     return ESP_FAIL;
 }
 
 esp_err_t start_file_server(void)
 {
-    // Initialize NVS flash - required for WiFi
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-      ESP_ERROR_CHECK(nvs_flash_erase());
-      ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
+    // Initialize upload progress structure
+    memset(&g_upload_progress, 0, sizeof(g_upload_progress));
+    g_upload_progress.in_progress = false;
+    strncpy(g_upload_progress.status, "Server ready", sizeof(g_upload_progress.status) - 1);
 
     ESP_LOGI(TAG, "Initializing WiFi AP...");
     if (init_wifi_ap() != ESP_OK) {
         ESP_LOGE(TAG, "WiFi AP initialization failed.");
         return ESP_FAIL;
     }
-
+    
     ESP_LOGI(TAG, "Starting HTTP server...");
     if (start_webserver() != ESP_OK) {
         ESP_LOGE(TAG, "HTTP server start failed.");
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "File server started successfully.");
+    // Use selective DNS redirection to avoid captive portal detection
+    // Only redirect specific domains instead of all queries
+    // dns_server_config_t config = DNS_SERVER_CONFIG_SINGLE("esp32.local" /* specific domain */, "WIFI_AP_DEF" /* softAP netif ID */);
+    // start_dns_server(&config);
+
+    ESP_LOGI(TAG, "File server started successfully. Access via http://192.168.4.1 or http://esp32.local");
     return ESP_OK;
 }

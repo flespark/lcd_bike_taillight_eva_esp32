@@ -30,7 +30,6 @@ static jpeg_dec_handle_t decoder_handle;
 static jpeg_dec_io_t *jpeg_io;
 static jpeg_dec_header_info_t *out_info;
 static uint8_t *out_buffer; // Buffer for decoded frames
-static bool first_frame = true;
 static bool end_play = false;
 
 static void video_write_callback(frame_data_t *data, void *arg);
@@ -126,7 +125,7 @@ void start_video_playback(lv_disp_t *disp_handle, const char *filename) {
     ESP_LOGI(TAG, "Initializing AVI player in start_video_playback.");
     avi_player_config_t avi_config = {
         .buffer_size = AVI_PLAYER_BUFFER_SIZE,
-        .priority = 3,
+        .priority = AVI_PLAYER_TASK_PRIORITY,
         .coreID = tskNO_AFFINITY,
         .video_cb = video_write_callback,
         .audio_cb = NULL,
@@ -148,7 +147,6 @@ void start_video_playback(lv_disp_t *disp_handle, const char *filename) {
     } else {
         ESP_LOGI(TAG, "AVI playback started successfully.");
         end_play = false;
-        first_frame = true;
     }
     
     return;
@@ -254,13 +252,8 @@ static void video_write_callback(frame_data_t *data, void *arg) {
         ESP_LOGI(TAG, "esp_new_jpeg Decode OK (%"PRIu32" bytes -> %dx%d), Time: %lld us",
                  data->data_bytes, out_info->width, out_info->height, decode_time);
 
-        // if (first_frame) {
-            // Refresh display - invalidate the specific image object
             // Protect LVGL call with lock when called from another task
             if(lvgl_port_lock(LVGL_PORT_LOCK_TIMEOUT)) {
-                // Ensure the image descriptor points to the updated buffer and
-                // has correct size (Size shouldn't change, but dimensions might
-                // if JPEG size != screen size)
                 if (img_dsc.header.w < out_info->width || img_dsc.header.h < out_info->height) {
                     img_dsc.header.w = out_info->width; // Use actual decoded width
                     img_dsc.header.h = out_info->height; // Use actual decoded height
@@ -271,8 +264,6 @@ static void video_write_callback(frame_data_t *data, void *arg) {
             } else {
                 ESP_LOGW(TAG, "Could not acquire LVGL lock to invalidate image.");
             }
-            first_frame = false;
-        // }
     } else {
         ESP_LOGE(TAG, "esp_new_jpeg Decode Failed (%s), Input size: %"PRIu32" bytes, Time: %lld us",
                  esp_err_to_name(ret), data->data_bytes, decode_time);
@@ -292,7 +283,7 @@ static void avi_play_end_callback(void *arg) {
     end_play = true;
 }
 
-esp_err_t sdcard_mount_and_test(void)
+esp_err_t sdcard_mount(void)
 {
     esp_err_t ret;
 
@@ -328,42 +319,7 @@ esp_err_t sdcard_mount_and_test(void)
     }
     ESP_LOGI(TAG, "Filesystem mounted (esp_vfs_fat_sdspi_mount success)");
 
-    // Card has been initialized, print its properties <<< ENSURE THIS IS CALLED >>>
     sdmmc_card_print_info(stdout, card);
 
-    // --- File Operations Test ---
-    const char* file_path = MOUNT_POINT "/test.txt";
-    ESP_LOGI(TAG, "Opening file %s for writing", file_path);
-    FILE *f = fopen(file_path, "w");
-    if (f == NULL) {
-        ESP_LOGE(TAG, "Failed to open file for writing");
-        // Consider attempting to unmount - requires card pointer
-        // esp_vfs_fat_sdcard_unmount(mount_point, card);
-        return ret; // Return error
-    }
-    fprintf(f, "Hello from ESP32! SD Card Test Successful.\n");
-    fclose(f);
-    ESP_LOGI(TAG, "File written successfully");
-
-    // Optional: Read file back
-    ESP_LOGI(TAG, "Reading file %s", file_path);
-    f = fopen(file_path, "r");
-    if (f == NULL) {
-        ESP_LOGE(TAG, "Failed to open file for reading");
-        // esp_vfs_fat_sdcard_unmount(mount_point, card); // Incorrect function
-        return ret; // Return error
-    }
-    char line[128];
-    fgets(line, sizeof(line), f);
-    fclose(f);
-    // strip newline
-    char *pos = strchr(line, '\n');
-    if (pos) {
-        *pos = '\0';
-    }
-    ESP_LOGI(TAG, "Read from file: '%s'", line);
-
-    // --- Test Complete --- 
-    // Bus initialized externally, mount point kept active
-    return ESP_OK; // Return success
+    return ESP_OK;
 }

@@ -33,17 +33,19 @@
 #define SD_PIN_NUM_MOSI 15
 #define SD_PIN_NUM_SCLK 14
 
-// Directory listing task configuration
-#define DIR_LISTING_TASK_STACK_SIZE 4096
-#define DIR_LISTING_TASK_PRIORITY 3
-
-// AVI player buffer size
+// AVI player configuration
 #define AVI_FILE_PATH "240_25fps.avi"
 #define AVI_PLAYER_BUFFER_SIZE (16 * 1024) // Increased buffer size for larger MJPEG frames
+#define AVI_PLAYER_TASK_PRIORITY 5
 
-// JPEG Decode Settings
+// JPEG Decode configuration
 #define JPEG_DECODE_BUFFER_SIZE (LCD_H_RES * LCD_V_RES * LVGL_COLOR_SIZE) // Buffer for one full decoded frame (RGB565)
 #define JPEG_SWAP_COLOR_BYTES 1 // Set to 1 if display requires RGB565 byte swap
+
+// File server configuration
+#define FILE_SERVER_WIFI_SSID "ESP32_FileServer"
+#define FILE_SERVER_TASK_STACK_SIZE 16384
+#define FILE_SERVER_TASK_PRIORITY 10
 
 extern lv_disp_t *disp_handle;
 extern esp_lcd_panel_io_handle_t io_handle;

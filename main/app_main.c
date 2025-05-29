@@ -68,7 +68,7 @@ void app_main(void)
 
     // SD card must before LCD initialized due to shared SPI
     bool sd_card_ok = false;
-    err = sdcard_mount_and_test(); // Call standard test function
+    err = sdcard_mount();
     if (err == ESP_OK) { // Check if card pointer is valid
         // *** Check VFS accessibility IMMEDIATELY after mount returns OK ***
         struct stat st_check;
@@ -81,7 +81,7 @@ void app_main(void)
             ESP_LOGE(TAG, "stat(%s) failed after mount! VFS inaccessible.", MOUNT_POINT);
         }
     } else {
-        ESP_LOGE(TAG, "sdcard_test() function returned %d (mount/basic test failed).", err);
+        ESP_LOGE(TAG, "sdcard_mount() function returned %d (mount/basic test failed).", err);
     }
     
     // Initialize LCD based shared SPI, and using esp_lvgl_port and esp_lcd_gc9a01

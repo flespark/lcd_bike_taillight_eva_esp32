@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(hello_world)
+project(esp_player)
 
 # Export compile_commands.json
 set(EXPORT_COMPILE_COMMANDS)

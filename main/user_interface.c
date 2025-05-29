@@ -10,9 +10,6 @@
 #include "main.h"
 
 static const char *TAG = "UI";
-static lv_color_t *lvgl_draw_buf1 = NULL;
-static lv_color_t *lvgl_draw_buf2 = NULL; // Optional second buffer
-static lv_draw_buf_t lvgl_disp_buf; // Declare the draw buffer struct
 
 lv_disp_t *disp_handle;
 
