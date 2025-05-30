@@ -29,11 +29,10 @@
 static const char *TAG = "FILE_SERVER";
 
 #define FILE_PATH_MAX 256
-#define SCRATCH_BUFSIZE 32768  // Increased from 16KB to 32KB for better performance
+#define SCRATCH_BUFSIZE 131072  // 128KB
 #define BASE_PATH "/sdcard"
-#define MIN_FREE_HEAP_SIZE (50 * 1024)  // 50KB minimum free heap
 #define HTTPD_503_SERVICE_UNAVAILABLE 503
-#define SYNC_INTERVAL (2 * 1024 * 1024)  // Sync every 2MB instead of 512KB
+#define SYNC_INTERVAL (2 * 1024 * 1024)  // Sync every 2MB
 
 // Structure to hold file upload context
 typedef struct {
@@ -71,33 +70,9 @@ extern const uint8_t index_html_end[]   asm("_binary_index_html_end");
 extern const uint8_t favicon_ico_start[] asm("_binary_favicon_ico_start");
 extern const uint8_t favicon_ico_end[]   asm("_binary_favicon_ico_end");
 
-// Custom request logging function
-static void log_incoming_request(httpd_req_t *req)
-{
-    ESP_LOGI(TAG, "HTTP Request: %s %s (Content-Length: %d)", 
-             (req->method == HTTP_GET) ? "GET" : 
-             (req->method == HTTP_POST) ? "POST" : "OTHER", 
-             req->uri, req->content_len);
-             
-    // Log some headers
-    size_t buf_len;
-    char *buf;
-    
-    // Log Content-Type if present
-    buf_len = httpd_req_get_hdr_value_len(req, "Content-Type") + 1;
-    if (buf_len > 1) {
-        buf = malloc(buf_len);
-        if (buf && (httpd_req_get_hdr_value_str(req, "Content-Type", buf, buf_len) == ESP_OK)) {
-            ESP_LOGI(TAG, "Content-Type: %s", buf);
-        }
-        free(buf);
-    }
-}
-
 // Handler to serve the index page
 static esp_err_t index_html_get_handler(httpd_req_t *req)
 {
-    log_incoming_request(req);
     ESP_LOGI(TAG, "Serving index.html");
     const size_t index_html_size = index_html_end - index_html_start;
     httpd_resp_set_type(req, "text/html");
@@ -117,7 +92,6 @@ static esp_err_t index_html_get_handler(httpd_req_t *req)
 // Handler to serve the favicon.ico
 static esp_err_t favicon_get_handler(httpd_req_t *req)
 {
-    log_incoming_request(req);
     const size_t favicon_size = favicon_ico_end - favicon_ico_start;
     httpd_resp_set_type(req, "image/x-icon");
     esp_err_t err = httpd_resp_send(req, (const char *)favicon_ico_start, favicon_size);
@@ -130,7 +104,6 @@ static esp_err_t favicon_get_handler(httpd_req_t *req)
 // Server-Sent Events handler for upload progress
 static esp_err_t progress_sse_handler(httpd_req_t *req)
 {
-    log_incoming_request(req);
     ESP_LOGI(TAG, "SSE progress handler called");
     
     httpd_resp_set_type(req, "text/event-stream");
@@ -197,7 +170,6 @@ static esp_err_t progress_sse_handler(httpd_req_t *req)
 // Handler to upload a file
 static esp_err_t upload_post_handler(httpd_req_t *req)
 {
-    log_incoming_request(req);
     ESP_LOGI(TAG, "=== UPLOAD HANDLER CALLED ===");
     ESP_LOGI(TAG, "Method: %s, URI: %s, Content-Length: %d", 
              (req->method == HTTP_POST) ? "POST" : "OTHER", req->uri, req->content_len);
@@ -313,9 +285,12 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
         ESP_LOGE(TAG, "Failed to acquire LVGL port lock for SD card operations.");
         g_upload_progress.in_progress = false;
         strncpy(g_upload_progress.status, "SD card lock failed", sizeof(g_upload_progress.status) - 1);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD card lock failed");
         return ESP_FAIL;
     }
+                 
+    // Stop video playback when a client connects to free up resources
+    // ESP_LOGI(TAG, "Stopping video playback - client connected");
+    // stop_video_playback(disp_handle);
 
     // Open file for writing with binary mode
     ESP_LOGI(TAG, "Creating file: %s", filepath);
@@ -340,9 +315,10 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     while (remaining > 0) {
         current_time = esp_timer_get_time();
         
-        // Receive data
+        int64_t t_recv_start = esp_timer_get_time();
         received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE));
-        
+        int64_t t_recv_end = esp_timer_get_time();
+
         if (received <= 0) {
             if (received == HTTPD_SOCK_ERR_TIMEOUT) {
                 ESP_LOGW(TAG, "Socket timeout, retrying... (remaining: %d)", remaining);
@@ -354,14 +330,19 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
             break;
         }
 
-        // Write data to file
+        int64_t t_write_start = esp_timer_get_time();
         size_t written = fwrite(buf, 1, received, fd);
+        int64_t t_write_end = esp_timer_get_time();
+
         if (written != received) {
             ESP_LOGE(TAG, "File write failed! Expected: %d, Written: %zu, errno: %d (%s)", 
                      received, written, errno, strerror(errno));
             ret = ESP_FAIL;
             break;
         }
+
+        // Log timing for this chunk
+        ESP_LOGI(TAG, "Chunk: %d bytes | recv: %.2f ms | write: %.2f ms", received, (t_recv_end - t_recv_start) / 1000.0, (t_write_end - t_write_start) / 1000.0);
 
         // Update counters and progress
         remaining -= received;
@@ -461,17 +442,17 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     g_upload_progress.progress_percent = 100.0f;
     strncpy(g_upload_progress.status, "Upload complete!", sizeof(g_upload_progress.status) - 1);
     
-    // Send success response
-    httpd_resp_set_status(req, "303 See Other");
-    httpd_resp_set_hdr(req, "Location", "/upload");
-    httpd_resp_sendstr(req, "File uploaded successfully");
+    // // Send success response
+    // httpd_resp_set_status(req, "303 See Other");
+    // httpd_resp_set_hdr(req, "Location", "/upload");
+    // httpd_resp_sendstr(req, "File uploaded successfully");
 
     // Restart player
-    ESP_LOGI(TAG, "Restarting video playback...");
-    lv_disp_t *disp = lv_disp_get_default();
-    if (disp) {
-        start_video_playback(disp, AVI_FILE_PATH);
-    }
+    // ESP_LOGI(TAG, "Restarting video playback...");
+    // lv_disp_t *disp = lv_disp_get_default();
+    // if (disp) {
+    //     start_video_playback(disp, MOUNT_POINT "/" AVI_FILE_PATH);
+    // }
     
     // Reset progress after a delay to show completion
     vTaskDelay(2000 / portTICK_PERIOD_MS);
@@ -507,8 +488,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*) event_data;
         ESP_LOGI(TAG, "station "MACSTR" join, AID=%d",
                  MAC2STR(event->mac), event->aid);
-                 
-        // Stop video playback when a client connects to free up resources
+
         ESP_LOGI(TAG, "Stopping video playback - client connected");
         stop_video_playback(disp_handle);
         
@@ -516,12 +496,11 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*) event_data;
         ESP_LOGI(TAG, "station "MACSTR" leave, AID=%d",
                  MAC2STR(event->mac), event->aid);
-                 
-        // Restart video playback when client disconnects
-        ESP_LOGI(TAG, "Restarting video playback - client disconnected");
+
+        ESP_LOGI(TAG, "Restarting video playback...");
         lv_disp_t *disp = lv_disp_get_default();
         if (disp) {
-            start_video_playback(disp, AVI_FILE_PATH);
+            start_video_playback(disp, MOUNT_POINT "/" AVI_FILE_PATH);
         }
     }
 }
@@ -555,8 +534,6 @@ esp_err_t init_wifi_ap(void)
             .ssid_len = strlen(FILE_SERVER_WIFI_SSID),
             .max_connection = 1, // Allow only 1 client
             .authmode = WIFI_AUTH_OPEN, // Open authentication
-            .channel = 6, // Use channel 6 for better performance
-            .beacon_interval = 100, // Default beacon interval
             .pairwise_cipher = WIFI_CIPHER_TYPE_NONE, // No encryption
             .ftm_responder = false, // Disable FTM responder
             .pmf_cfg = {
@@ -578,9 +555,6 @@ esp_err_t init_wifi_ap(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
-
-    // Set maximum TX power for better signal
-    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(78)); // 19.5 dBm
 
     esp_netif_ip_info_t ip_info;
     esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"), &ip_info);
@@ -614,11 +588,6 @@ esp_err_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768; // Larger control port
     config.max_open_sockets = 7; // More sockets for concurrent connections
-    
-    // Check available memory before starting server
-    size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-    size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    ESP_LOGI(TAG, "Pre-server memory: Heap %zu bytes, PSRAM %zu bytes", free_heap, free_psram);
     
     // Allocate scratch buffer (user_ctx for handlers)
     // Try PSRAM first for better performance

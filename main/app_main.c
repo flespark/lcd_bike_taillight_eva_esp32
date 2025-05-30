@@ -143,10 +143,8 @@ void app_main(void)
 
     // Video Playback Start
     if (sd_card_ok) { // Only attempt playback if SD card is OK
-        char full_avi_path[sizeof(MOUNT_POINT) + sizeof(AVI_FILE_PATH) + 2];
-        sprintf(full_avi_path, "%s/%s", MOUNT_POINT, AVI_FILE_PATH);
         ESP_LOGI(TAG, "Attempting to start video playback");
-        start_video_playback(disp_handle, full_avi_path); 
+        start_video_playback(disp_handle, MOUNT_POINT "/" AVI_FILE_PATH); 
     } else {
         ESP_LOGE(TAG, "Skipping video playback start because SD card failed.");
     }
