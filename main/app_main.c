@@ -30,14 +30,14 @@ static esp_err_t sd_lcd_shared_spi_init(void)
     esp_err_t err = ESP_OK;
 
     // Initialize common SPI bus
-    spi_bus_config_t buscfg={
-        .sclk_io_num = LCD_PIN_NUM_SCLK,    
-        .mosi_io_num = LCD_PIN_NUM_MOSI,    
-        .miso_io_num = SD_PIN_NUM_MISO,     
+    spi_bus_config_t buscfg = {
+        .sclk_io_num   = LCD_PIN_NUM_SCLK,
+        .mosi_io_num   = LCD_PIN_NUM_MOSI,
+        .miso_io_num   = SD_PIN_NUM_MISO,
         .quadwp_io_num = GPIO_NUM_NC,
         .quadhd_io_num = GPIO_NUM_NC,
         // Set smaller DMA-friendly size. 4092 is common for SD card compatibility.
-        .max_transfer_sz = 4092, 
+        .max_transfer_sz = 4092,
     };
     // Initialize WITH DMA
     err = spi_bus_initialize(LCD_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO);
@@ -45,7 +45,7 @@ static esp_err_t sd_lcd_shared_spi_init(void)
         ESP_LOGE(TAG, "Failed to initialize SPI bus");
         return err;
     }
-    
+
     return err;
 }
 

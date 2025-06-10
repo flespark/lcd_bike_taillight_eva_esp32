@@ -26,7 +26,7 @@ software guideline:
 - project build with ESP IDF, use accessible component ESP register as possible. please run `get_idf` to activate IDF command line environment before execute any IDF command(eg. idf.py)
 - suggested code should refer to example code of component, DO NOT use assumed function and definition
 
-codebase acknowedge:
+codebase acknowledge:
 - index all codebase build for target that list in compile db @build/compile_commands.json
 - for linter error, because using clangd as linter which refer to compile db that generate by build process. So linter could not recognize added component before build.
 - only use exist API by check added IDF component in CMake, and DO NOT remove them.

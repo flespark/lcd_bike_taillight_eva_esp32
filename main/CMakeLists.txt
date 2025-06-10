@@ -1,9 +1,8 @@
 file(GLOB_RECURSE SOURCES "*.c")
 
 idf_component_register(SRCS ${SOURCES}
-                    REQUIRES lvgl esp_lcd esp_lcd_gc9a01 esp_lvgl_port sdmmc_rev fatfs avi_player_rev
-                        esp_new_jpeg esp_wifi esp_event esp_netif esp_http_server dns_server
-                    PRIV_REQUIRES spi_flash nvs_flash
+                    REQUIRES sdmmc_rev avi_player_rev fatfs
+                    PRIV_REQUIRES esp_wifi nvs_flash esp_http_server
                     INCLUDE_DIRS "include"
                     EMBED_FILES "static/index.html" "static/favicon.ico")
 

@@ -1,5 +1,4 @@
 {
-    "idf.pythonInstallPath": "/usr/bin/python3",
     "idf.flashType": "UART",
     "idf.port": "/dev/tty.wchusbserial58CD0003591",
     "idf.flashBaudRate": "460800",
